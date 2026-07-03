@@ -88,33 +88,26 @@ export class TreemapView extends BaseView {
     const r = this.canvas.getBoundingClientRect();
     const px = e.clientX - r.left, py = e.clientY - r.top;
     const b = this._hit(px, py);
+    const zoomOut = () => { if (this.focus != null) { const par = this.ct.prefix[this.focus]; this.focus = par >= 0 ? par : null; this._markZoomed(); this.relayout(); } };
 
-    // zoom in on click; zoom out if clicking the already-focused root
-    if (b) {
-      if (this.focus != null && b.node === this.focus) {
-        // clicked the focused root — zoom out
-        const parentNode = this.ct.prefix[this.focus];
-        this.focus = parentNode >= 0 ? parentNode : null;
-        this._markZoomed();
-        this.relayout();
-        return;
-      }
-      // select + zoom in
-      this.selectedFunc = b.func;
-      this.selectedNode = b.node;
-      this._updateDetail(b);
-      if (this._opts.onSelect) this._opts.onSelect(b);
-      this.focus = b.node;
-      this._markZoomed();
-      this.relayout();
-    } else {
-      // click on empty — zoom out
-      if (this.focus != null) {
-        const parentNode = this.ct.prefix[this.focus];
-        this.focus = parentNode >= 0 ? parentNode : null;
-        this.relayout();
-      }
+    if (!b) { zoomOut(); return; } // click on empty → out one level
+
+    const parent = this.ct.prefix[b.node];
+    // Focus the clicked cell's PARENT, not the cell itself — a lone leaf fills the whole treemap
+    // and isn't useful; showing the cell among its siblings (one level short of full zoom) is.
+    // Clicking a cell whose siblings are already in view (its parent is the current focus, or it
+    // IS the focus) zooms back out one level instead of doing nothing.
+    if (this.focus != null && (b.node === this.focus || parent === this.focus)) {
+      zoomOut();
+      return;
     }
+    this.selectedFunc = b.func;
+    this.selectedNode = b.node;
+    this._updateDetail(b);
+    if (this._opts.onSelect) this._opts.onSelect(b);
+    this.focus = parent >= 0 ? parent : b.node;
+    this._markZoomed();
+    this.relayout();
   }
 
   // No minimap chrome — never block contextmenu/event-routing code that checks this.
