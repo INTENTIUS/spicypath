@@ -42,7 +42,14 @@ export function colorForPackage(pkg) {
   const dL = (((h >>> 9) % 5) - 2) * 0.035;   // ±0.07, 5 steps
   return oklchToHex({ L: clamp(L + dL, 0.20, 0.92), C, H: (H + dH + 360) % 360 });
 }
-export function colorForFunc(p, func) { return colorForPackage(packageOf(funcName(p, func), funcFile(p, func))); }
+export function colorForFunc(p, func) {
+  const name = funcName(p, func);
+  // Heap dumps (kind:'heap') are class-dominated, and packageOf buckets by top-level package
+  // (every `com.acme.*` class → "com"), which paints the retained-size icicle a single hue. Colour
+  // heap frames by their full class name instead so each class is visually distinct.
+  if (p.capabilities && p.capabilities.kind === 'heap') return colorForPackage(name);
+  return colorForPackage(packageOf(name, funcFile(p, func)));
+}
 
 // Diff coloring, from the theme: red = more in B (regression), blue = less (improvement),
 // theme-grey ≈ unchanged (stays light on light themes, so neutrals don't read as dark).
