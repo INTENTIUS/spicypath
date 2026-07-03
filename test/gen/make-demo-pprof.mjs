@@ -84,6 +84,7 @@ function build(sampleTypes, valueOf) {
   return cat(...parts);
 }
 
-writeFileSync('src/samples/multi-value.pprof', build([['cpu', 'nanoseconds'], ['alloc_space', 'bytes']], (s) => [s.cpu, s.alloc]));
+// Go CPU profiles carry samples(count) + cpu(nanoseconds); add alloc_space(bytes) for a third metric.
+writeFileSync('src/samples/multi-value.pprof', build([['samples', 'count'], ['cpu', 'nanoseconds'], ['alloc_space', 'bytes']], (s) => [Math.max(1, Math.round(s.cpu / 10_000_000)), s.cpu, s.alloc]));
 writeFileSync('src/samples/alloc-heap.pprof', build([['alloc_space', 'bytes'], ['alloc_objects', 'count']], (s) => [s.alloc, s.alloc ? Math.max(1, Math.round(s.alloc / 64)) : 0]));
 console.log('wrote multi-value.pprof + alloc-heap.pprof from', stacks.length, 'stacks,', funcId.size, 'functions');

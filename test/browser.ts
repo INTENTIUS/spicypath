@@ -1351,12 +1351,21 @@ try {
 
   // (4) Collision guard: on a multi-value profile, relabeling the active weight to a name that
   // already exists as another column is rejected (would otherwise overwrite that column).
-  await evalIn(`window.__app.loadSample('samples/multi-value.pprof')`);
-  await poll(`window.__fv && window.__fv.p.capabilities.weightTypes.length >= 2 ? 1 : 0`);
-  const fg48Coll = await evalIn(`(()=>{const f=window.__fv;const before=f.weightType;const other=f.p.capabilities.weightTypes.find(w=>w!==before);window.__app.setWeightUnit(other==='samples'?'samples':'samples');return {before,wtsBefore:[...f.p.capabilities.weightTypes]};})()`);
-  await sleep(50);
-  const fg48CollAfter = await evalIn(`(()=>{const f=window.__fv;return {wt:f.weightType,wts:[...f.p.capabilities.weightTypes]};})()`);
-  check('FG-048: relabel to an existing weight name is blocked (no corruption)', fg48CollAfter.wt === fg48Coll.before && JSON.stringify(fg48CollAfter.wts.slice().sort()) === JSON.stringify(fg48Coll.wtsBefore.slice().sort()), `before=${fg48Coll.before} after=${fg48CollAfter.wt} wts=${JSON.stringify(fg48CollAfter.wts)}`);
+  // Self-contained: await the reload and read/relabel in ONE evaluation so there's no cross-call
+  // race on mid-reload state (view.weightType vs p.capabilities can briefly disagree otherwise).
+  // multi-value.pprof carries a 'samples' column; the active weight defaults to cpu_nanos, so
+  // relabeling to the unit 'samples' targets an EXISTING column → the guard must block it.
+  const fg48Coll = await evalIn(`(async()=>{
+    await window.__app.loadSample('samples/multi-value.pprof');
+    const f = window.__fv;
+    const before = f.weightType;
+    const wtsBefore = [...f.p.capabilities.weightTypes];
+    window.__app.setWeightUnit('samples');
+    return { before, wtsBefore, after: window.__fv.weightType, wtsAfter: [...window.__fv.p.capabilities.weightTypes] };
+  })()`);
+  check('FG-048: relabel to an existing weight name is blocked (no corruption)',
+    fg48Coll.before !== 'samples' && fg48Coll.wtsBefore.includes('samples') && fg48Coll.after === fg48Coll.before && JSON.stringify(fg48Coll.wtsAfter.slice().sort()) === JSON.stringify(fg48Coll.wtsBefore.slice().sort()),
+    `before=${fg48Coll.before} wtsBefore=${JSON.stringify(fg48Coll.wtsBefore)} after=${fg48Coll.after} wtsAfter=${JSON.stringify(fg48Coll.wtsAfter)}`);
 
   // (4) The palette lists "Weight unit:" entries when a profile is loaded.
   await evalIn(`(()=>{window.dispatchEvent(new KeyboardEvent('keydown',{key:'k',ctrlKey:true,bubbles:true}));})()`);
