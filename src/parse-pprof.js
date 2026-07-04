@@ -6,16 +6,58 @@ import { ProfileBuilder } from './model.js';
 const td = new TextDecoder();
 
 class Reader {
-  constructor(buf, pos = 0, end) { this.buf = buf; this.pos = pos; this.end = end == null ? buf.length : end; }
+  constructor(buf, pos = 0, end) {
+    this.buf = buf;
+    this.pos = pos;
+    this.end = end == null ? buf.length : end;
+  }
   eof() { return this.pos >= this.end; }
-  varint() { let shift = 0, res = 0; for (;;) { const b = this.buf[this.pos++]; res += (b & 0x7f) * Math.pow(2, shift); if ((b & 0x80) === 0) break; shift += 7; } return res; }
+  varint() {
+    let shift = 0, res = 0;
+    for (;;) {
+      if (this.pos >= this.end) throw new Error(`pprof: varint truncated at offset ${this.pos}`);
+      const b = this.buf[this.pos++];
+      res += (b & 0x7f) * Math.pow(2, shift);
+      if ((b & 0x80) === 0) break;
+      shift += 7;
+      if (shift >= 64) throw new Error(`pprof: varint too long at offset ${this.pos}`);
+    }
+    return res;
+  }
   tag() { const t = this.varint(); return { field: Math.floor(t / 8), wire: t & 7 }; }
-  bytes() { const n = this.varint(); const s = this.pos; this.pos += n; return this.buf.subarray(s, s + n); }
+  bytes() {
+    const n = this.varint();
+    if (n < 0) throw new Error(`pprof: negative length ${n} at offset ${this.pos}`);
+    if (this.pos + n > this.end) throw new Error(`pprof: length-delimited field length ${n} at offset ${this.pos} exceeds bounds (end=${this.end})`);
+    const s = this.pos; this.pos += n; return this.buf.subarray(s, s + n);
+  }
   str() { return td.decode(this.bytes()); }
-  sub() { const n = this.varint(); const r = new Reader(this.buf, this.pos, this.pos + n); this.pos += n; return r; }
-  skip(wire) { if (wire === 0) this.varint(); else if (wire === 2) { const n = this.varint(); this.pos += n; } else if (wire === 5) this.pos += 4; else if (wire === 1) this.pos += 8; else throw new Error('wire ' + wire); }
+  sub() {
+    const n = this.varint();
+    if (n < 0) throw new Error(`pprof: negative submessage length ${n} at offset ${this.pos}`);
+    if (this.pos + n > this.end) throw new Error(`pprof: submessage length ${n} at offset ${this.pos} exceeds parent bounds (end=${this.end})`);
+    const r = new Reader(this.buf, this.pos, this.pos + n);
+    this.pos += n;
+    return r;
+  }
+  skip(wire) {
+    if (wire === 0) this.varint();
+    else if (wire === 2) { const n = this.varint(); if (n < 0 || this.pos + n > this.end) throw new Error(`pprof: skip wire=2 length ${n} at offset ${this.pos} exceeds bounds`); this.pos += n; }
+    else if (wire === 5) { if (this.pos + 4 > this.end) throw new Error(`pprof: skip wire=5 truncated at offset ${this.pos}`); this.pos += 4; }
+    else if (wire === 1) { if (this.pos + 8 > this.end) throw new Error(`pprof: skip wire=1 truncated at offset ${this.pos}`); this.pos += 8; }
+    else throw new Error('wire ' + wire);
+  }
 }
-function packed(r) { const out = []; const s = r.sub(); while (!s.eof()) out.push(s.varint()); return out; }
+
+function packed(r) {
+  const out = [];
+  const s = r.sub();
+  // Guard: the submessage Reader already bounds-checks against its own end, so varint()
+  // inside will throw on truncation rather than spinning forever.
+  while (!s.eof()) out.push(s.varint());
+  return out;
+}
+
 function mapType(s) {
   if (s === 'cpu') return 'cpu_nanos';
   if (s === 'wall') return 'wall_nanos';
@@ -30,14 +72,30 @@ export function parsePprofBytes(data) {
   const funcs = new Map(), locs = new Map();
   while (!r.eof()) {
     const { field, wire } = r.tag();
-    if (field === 1 && wire === 2) { const s = r.sub(); let type = 0, unit = 0; while (!s.eof()) { const t = s.tag(); if (t.field === 1) type = s.varint(); else if (t.field === 2) unit = s.varint(); else s.skip(t.wire); } sampleTypes.push({ type, unit }); }
-    else if (field === 2 && wire === 2) {
+    if (field === 1 && wire === 2) {
+      const s = r.sub(); let type = 0, unit = 0;
+      while (!s.eof()) { const t = s.tag(); if (t.field === 1) type = s.varint(); else if (t.field === 2) unit = s.varint(); else s.skip(t.wire); }
+      sampleTypes.push({ type, unit });
+    } else if (field === 2 && wire === 2) {
       const s = r.sub(); const locIds = [], vals = [];
-      while (!s.eof()) { const t = s.tag(); if (t.field === 1) { if (t.wire === 2) locIds.push(...packed(s)); else locIds.push(s.varint()); } else if (t.field === 2) { if (t.wire === 2) vals.push(...packed(s)); else vals.push(s.varint()); } else s.skip(t.wire); }
+      while (!s.eof()) {
+        const t = s.tag();
+        if (t.field === 1) { if (t.wire === 2) locIds.push(...packed(s)); else locIds.push(s.varint()); }
+        else if (t.field === 2) { if (t.wire === 2) vals.push(...packed(s)); else vals.push(s.varint()); }
+        else s.skip(t.wire);
+      }
       samples.push({ locIds, vals });
     } else if (field === 4 && wire === 2) {
       const s = r.sub(); let id = 0; const lines = [];
-      while (!s.eof()) { const t = s.tag(); if (t.field === 1) id = s.varint(); else if (t.field === 4 && t.wire === 2) { const l = s.sub(); let fn = 0, line = 0; while (!l.eof()) { const lt = l.tag(); if (lt.field === 1) fn = l.varint(); else if (lt.field === 2) line = l.varint(); else l.skip(lt.wire); } lines.push({ fn, line }); } else s.skip(t.wire); }
+      while (!s.eof()) {
+        const t = s.tag();
+        if (t.field === 1) id = s.varint();
+        else if (t.field === 4 && t.wire === 2) {
+          const l = s.sub(); let fn = 0, line = 0;
+          while (!l.eof()) { const lt = l.tag(); if (lt.field === 1) fn = l.varint(); else if (lt.field === 2) line = l.varint(); else l.skip(lt.wire); }
+          lines.push({ fn, line });
+        } else s.skip(t.wire);
+      }
       locs.set(id, lines);
     } else if (field === 5 && wire === 2) {
       const s = r.sub(); let id = 0, name = 0, file = 0, line = 0;

@@ -43,6 +43,7 @@ const MAGIC = 0x464c5200; // 'FLR\0'
 
 function readChunkHeader(buf, pos) {
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  if (pos + CHUNK_HDR_SIZE > buf.length) throw new Error('jfr: chunk header truncated');
   const magic = dv.getUint32(pos, false);
   if (magic !== MAGIC) throw new Error(`Bad JFR magic 0x${magic.toString(16)}`);
   function i64(off) {
@@ -65,9 +66,12 @@ function readChunkHeader(buf, pos) {
 
 // Reads an unsigned LEB128 varint as a JS Number.
 // Safe up to 2^53 which covers all practical JFR values.
+// Throws if we run off the end of the buffer or if we exceed 9 bytes without terminating.
 function readVarlong(buf, pos) {
+  const end = buf.length;
   let val = 0, shift = 0;
   for (let i = 0; i < 9; i++) {
+    if (pos >= end) throw new Error(`jfr: varint truncated at offset ${pos}`);
     const b = buf[pos++];
     if (i < 8) {
       val += (b & 0x7f) * Math.pow(2, shift);
@@ -86,6 +90,8 @@ function readVarlong(buf, pos) {
 //  0=null, 1="", 2=cp-ref(varint index into String pool), 3=UTF8 [len][bytes],
 //  4=char-array [len][char-varints], 5=Latin1 [len][bytes]
 function readStringField(buf, pos) {
+  const end = buf.length;
+  if (pos >= end) throw new Error(`jfr: string tag truncated at offset ${pos}`);
   const tag = buf[pos++];
   if (tag === 0) return [null, pos];
   if (tag === 1) return ['', pos];
@@ -95,17 +101,25 @@ function readStringField(buf, pos) {
   }
   if (tag === 3) {
     const [len, p2] = readVarlong(buf, pos);
+    if (len < 0 || p2 + len > end) throw new Error(`jfr: UTF8 string length ${len} at offset ${pos} exceeds buffer`);
     const s = new TextDecoder().decode(buf.subarray(p2, p2 + len));
     return [s, p2 + len];
   }
   if (tag === 4) {
     const [len, p2] = readVarlong(buf, pos);
+    if (len < 0) throw new Error(`jfr: char-array string length ${len} at offset ${pos} is negative`);
+    // Guard: at minimum 1 byte per character (most VLQ-encoded chars are 1 byte)
+    if (p2 + len > end) throw new Error(`jfr: char-array string length ${len} at offset ${pos} exceeds buffer`);
     let p = p2, s = '';
-    for (let i = 0; i < len; i++) { const [c, np] = readVarlong(buf, p); s += String.fromCodePoint(c); p = np; }
+    for (let i = 0; i < len; i++) {
+      if (p >= end) throw new Error(`jfr: char-array truncated at offset ${p}`);
+      const [c, np] = readVarlong(buf, p); s += String.fromCodePoint(c); p = np;
+    }
     return [s, p];
   }
   if (tag === 5) {
     const [len, p2] = readVarlong(buf, pos);
+    if (len < 0 || p2 + len > end) throw new Error(`jfr: Latin1 string length ${len} at offset ${pos} exceeds buffer`);
     let s = '';
     for (let i = 0; i < len; i++) s += String.fromCharCode(buf[p2 + i]);
     return [s, p2 + len];
@@ -122,6 +136,8 @@ function parseMetadata(buf, metaStart) {
   // [size:vi][typeId=0:vi][startTime:vi][duration:vi][metaId:vi]
   // [strCount:vi][string*]
   // [root element tree]
+  const end = buf.length;
+  if (metaStart >= end) throw new Error(`jfr: metadata offset ${metaStart} out of bounds`);
   let p = metaStart;
   [, p] = readVarlong(buf, p); // size
   [, p] = readVarlong(buf, p); // typeId
@@ -131,6 +147,8 @@ function parseMetadata(buf, metaStart) {
 
   let [strCount, p2] = readVarlong(buf, p);
   p = p2;
+  // Guard string count against buffer: at least 1 byte per string (the tag byte)
+  if (strCount < 0 || p + strCount > end) throw new Error(`jfr: metadata strCount ${strCount} at offset ${p} too large`);
   const strings = [];
   for (let i = 0; i < strCount; i++) {
     const [s, np] = readMetaString(buf, p);
@@ -138,11 +156,14 @@ function parseMetadata(buf, metaStart) {
     p = np;
   }
 
-  // Recursive element reader
-  function readElement(pos) {
+  // Recursive element reader (metadata element tree is bounded by the event size, so
+  // deep recursion from malformed childCount is a concern — cap depth)
+  function readElement(pos, depth) {
+    if (depth > 512) throw new Error('jfr: metadata element tree too deep (possible malformed childCount)');
     const [nameIdx, p1] = readVarlong(buf, pos);
     const name = strings[nameIdx] || '';
     const [attrCount, p2] = readVarlong(buf, p1);
+    if (attrCount < 0 || attrCount > 65536) throw new Error(`jfr: metadata attrCount ${attrCount} too large`);
     let p = p2;
     const attrs = {};
     for (let i = 0; i < attrCount; i++) {
@@ -152,17 +173,18 @@ function parseMetadata(buf, metaStart) {
       p = p4;
     }
     const [childCount, p5] = readVarlong(buf, p);
+    if (childCount < 0 || childCount > 65536) throw new Error(`jfr: metadata childCount ${childCount} too large`);
     p = p5;
     const children = [];
     for (let i = 0; i < childCount; i++) {
-      const [child, np] = readElement(p);
+      const [child, np] = readElement(p, depth + 1);
       children.push(child);
       p = np;
     }
     return [{ name, attrs, children }, p];
   }
 
-  const [root] = readElement(p);
+  const [root] = readElement(p, 0);
 
   // Build class schema map: classId -> { name, fields }
   // fields: [{name, classId, isCP, isArray}] — only serialized (non-settings) named fields.
@@ -218,10 +240,13 @@ function makeValueReader(classes) {
       } else if (f.isArray) {
         const [count, p2] = readVarlong(buf, pos);
         pos = p2;
+        // Guard: array item count must not exceed remaining bytes (at min 1 byte/item)
+        if (count < 0 || pos + count > buf.length) throw new Error(`jfr: array field '${f.name}' count ${count} at offset ${pos} too large`);
         const items = [];
         // Byte arrays in JFR are stored as raw bytes, not varints
         const itemCls = classes.get(f.classId);
         if (itemCls && itemCls.name === BYTE_NAME) {
+          if (pos + count > buf.length) throw new Error(`jfr: byte array truncated at offset ${pos}`);
           for (let i = 0; i < count; i++) items.push(buf[pos++]);
         } else {
           for (let i = 0; i < count; i++) {
@@ -254,6 +279,7 @@ function parseCheckpoints(buf, classes, chunkStart, chunkEnd) {
     const eventStart = p;
     const [size, p2] = readVarlong(buf, p);
     if (size === 0) break;
+    if (size < 0) throw new Error(`jfr: negative event size ${size} at offset ${p}`);
     const eventEnd = eventStart + size;
     if (eventEnd > chunkEnd) break;
 
@@ -268,11 +294,14 @@ function parseCheckpoints(buf, classes, chunkStart, chunkEnd) {
       [, pp] = readVarlong(buf, pp); // delta
       [, pp] = readVarlong(buf, pp); // typeMask
       const [poolCount, pp2] = readVarlong(buf, pp);
+      if (poolCount < 0 || poolCount > 65536) throw new Error(`jfr: checkpoint poolCount ${poolCount} at offset ${pp} too large`);
       pp = pp2;
 
       for (let pi = 0; pi < poolCount && pp < eventEnd; pi++) {
         const [classId, pp3] = readVarlong(buf, pp);
         const [count, pp4] = readVarlong(buf, pp3);
+        // Guard count against event boundary (at minimum 1 byte per entry for its idx varint)
+        if (count < 0 || pp4 + count > eventEnd) throw new Error(`jfr: pool classId=${classId} count ${count} at offset ${pp3} too large`);
         pp = pp4;
 
         if (!pools.has(classId)) pools.set(classId, new Map());
@@ -451,8 +480,13 @@ export function parseJfrBytes(bytes) {
     if (buf.length - chunkStart < CHUNK_HDR_SIZE) break;
     let hdr;
     try { hdr = readChunkHeader(buf, chunkStart); } catch (_) { break; }
+    if (hdr.chunkSize <= 0 || hdr.chunkSize > buf.length - chunkStart) break;
     const chunkEnd = chunkStart + hdr.chunkSize;
-    if (hdr.chunkSize <= 0 || chunkEnd > buf.length) break;
+
+    // Validate metaOffset before passing to parseMetadata
+    if (hdr.metaOffset < 0 || chunkStart + hdr.metaOffset >= chunkEnd) {
+      chunkStart = chunkEnd; continue;
+    }
 
     // Parse metadata → type schema
     let classes;
@@ -553,12 +587,15 @@ export function parseJfrBytes(bytes) {
     let p = chunkStart + CHUNK_HDR_SIZE;
     while (p < chunkEnd) {
       const eventStart = p;
-      const [size, p2] = readVarlong(buf, p);
+      let size, p2;
+      try { [size, p2] = readVarlong(buf, p); } catch (_) { break; }
       if (size === 0) break;
+      if (size < 0) break; // malformed
       const eventEnd = eventStart + size;
-      if (eventEnd > chunkEnd) break;
+      if (eventEnd > chunkEnd || eventEnd <= eventStart) break; // malformed or zero-progress
 
-      const [typeId, p3] = readVarlong(buf, p2);
+      let typeId, p3;
+      try { [typeId, p3] = readVarlong(buf, p2); } catch (_) { p = eventEnd; continue; }
 
       // --- ExecutionSample (CPU) ---
       if (execSampleId >= 0 && typeId === execSampleId && execFields) {

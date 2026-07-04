@@ -203,11 +203,51 @@ export function parseHprof(bytes) {
 // Returns the raw arrays that both parseHprof (via hydrateHeap) and parseHprofRaw use.
 function _parseHprofInternal(bytes) {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const len = bytes.length;
+
+  // --- Bounds-checked helpers ---
+  // These throw with a clear message on truncation so the caller's try/catch handles it cleanly.
+  function need(off, n, ctx) {
+    if (off < 0 || n < 0 || off + n > len) {
+      throw new Error(`hprof: truncated/invalid length at offset ${off} (need ${n} bytes, have ${len - off}) in ${ctx}`);
+    }
+  }
+
+  // Validated u4 read (bounds-checked before read)
+  function getU32(off, ctx) {
+    need(off, 4, ctx);
+    return dv.getUint32(off, false);
+  }
+
+  // Validated u2 read
+  function getU16(off, ctx) {
+    need(off, 2, ctx);
+    return dv.getUint16(off, false);
+  }
+
+  // Validated id read (4 or 8 bytes)
+  function getId(off, idSize, ctx) {
+    need(off, idSize, ctx);
+    return readId(dv, off, idSize);
+  }
+
+  // Maximum sane element count: refuse to loop/allocate more entries than bytes remaining.
+  // `bytesPerElem` is the minimum bytes consumed per iteration (lower bound).
+  function checkCount(count, off, bytesPerElem, ctx) {
+    if (count < 0) throw new Error(`hprof: negative count ${count} at offset ${off} in ${ctx}`);
+    const remaining = len - off;
+    const maxCount = bytesPerElem > 0 ? Math.floor(remaining / bytesPerElem) : remaining;
+    if (count > maxCount) {
+      throw new Error(`hprof: count ${count} at offset ${off} exceeds remaining bytes (${remaining}) in ${ctx}`);
+    }
+  }
 
   // Parse header: NUL-terminated version string, then u4 idSize, u8 timestamp.
   let hdrEnd = 0;
-  while (hdrEnd < bytes.length && bytes[hdrEnd] !== 0) hdrEnd++;
-  const idSize = dv.getUint32(hdrEnd + 1, false);
+  while (hdrEnd < len && bytes[hdrEnd] !== 0) hdrEnd++;
+  if (hdrEnd + 1 + 4 + 8 > len) throw new Error('hprof: header truncated');
+  const idSize = getU32(hdrEnd + 1, 'header idSize');
+  if (idSize !== 4 && idSize !== 8) throw new Error(`hprof: unsupported idSize ${idSize}`);
   // Record stream starts after: version\0 (hdrEnd+1 bytes) + u4 idSize + u8 timestamp
   const recordStart = hdrEnd + 1 + 4 + 8;
 
@@ -230,19 +270,24 @@ function _parseHprofInternal(bytes) {
   // ── Pass 1: top-level records ────────────────────────────────────────────────────────────────
   {
     let off = recordStart;
-    while (off + 9 <= bytes.length) {
+    while (off + 9 <= len) {
       const tag = bytes[off];
-      const len = dv.getUint32(off + 5, false); // skip u4 timeOffset at off+1
+      // Guard: record length field must be readable
+      const recLen = getU32(off + 5, 'record length');
       const bodyStart = off + 9;
-      const bodyEnd   = bodyStart + len;
+      const bodyEnd   = bodyStart + recLen;
+      // Guard: body must fit in file
+      if (bodyEnd > len) throw new Error(`hprof: record at offset ${off} (tag=0x${tag.toString(16)}) body extends past end of file`);
 
       if (tag === 0x01) {
         // STRING_IN_UTF8: id stringId, then utf8 bytes
+        need(bodyStart, idSize, 'STRING_IN_UTF8 id');
         const sId = readId(dv, bodyStart, idSize);
         const str = new TextDecoder().decode(bytes.subarray(bodyStart + idSize, bodyEnd));
         strings.set(sId, str);
       } else if (tag === 0x02) {
         // LOAD_CLASS: u4 classSerial, id classObjId, u4 stackSerial, id classNameStringId
+        need(bodyStart, 4 + idSize + 4 + idSize, 'LOAD_CLASS');
         const classObjId     = readId(dv, bodyStart + 4, idSize);
         const classNameStrId = readId(dv, bodyStart + 4 + idSize + 4, idSize);
         classNameIds.set(classObjId, classNameStrId);
@@ -254,45 +299,66 @@ function _parseHprofInternal(bytes) {
         // Scan sub-records for CLASS_DUMP (0x20) only.
         let p = bodyStart;
         while (p < bodyEnd) {
+          if (p + 1 > bodyEnd) break;
           const subTag = bytes[p]; p++;
+          const subStart = p; // position after subTag
           if (subTag === 0x20) {
             // CLASS_DUMP — parse fully
+            need(p, idSize, 'CLASS_DUMP classObjId');
             const classObjId = readId(dv, p, idSize); p += idSize;
-            p += 4; // stack serial
+            need(p, 4, 'CLASS_DUMP stackSerial'); p += 4; // stack serial
+            need(p, idSize, 'CLASS_DUMP superId');
             const superId = readId(dv, p, idSize); p += idSize;
-            p += idSize * 5; // loader, signer, protDomain, r1, r2 (5 more ids) — skip
+            need(p, idSize * 5, 'CLASS_DUMP 5 ids'); p += idSize * 5; // loader, signer, protDomain, r1, r2
+            need(p, 4, 'CLASS_DUMP instanceSize');
             const instanceSize = dv.getUint32(p, false); p += 4;
-            // constant pool: u2 cpCount, then cpCount entries of [u2 cpIndex, u1 type, value]
-            const cpCount = dv.getUint16(p, false); p += 2;
+
+            // constant pool
+            const cpCount = getU16(p, 'CLASS_DUMP cpCount'); p += 2;
+            checkCount(cpCount, p, 3, 'CLASS_DUMP cpCount'); // minimum 3 bytes per entry (u2+u1)
             for (let i = 0; i < cpCount; i++) {
-              p += 2; // constant pool index (u2)
+              need(p, 3, 'CLASS_DUMP cp entry header'); p += 2; // constant pool index (u2)
               const cpType = bytes[p]; p++;
-              if (cpType === 2) p += idSize;
-              else p += (TYPE_SIZE[cpType] ?? 4);
+              const cpSz = cpType === 2 ? idSize : (TYPE_SIZE[cpType] ?? 4);
+              need(p, cpSz, 'CLASS_DUMP cp entry value'); p += cpSz;
             }
-            // static fields: u2 nStatic, then [id nameStrId, u1 type, value]. An object-typed
-            // static field is a GC root (the class holds the referenced object alive) — collect
-            // its target so much of a real heap's object graph (held by statics) is reachable.
-            const nStatic = dv.getUint16(p, false); p += 2;
+
+            // static fields
+            const nStatic = getU16(p, 'CLASS_DUMP nStatic'); p += 2;
+            checkCount(nStatic, p, idSize + 1, 'CLASS_DUMP nStatic'); // min idSize+1 per field
             for (let i = 0; i < nStatic; i++) {
+              need(p, idSize + 1, 'CLASS_DUMP static field header');
               p += idSize; // nameStringId
               const fType = bytes[p]; p++;
+              const fSz = fType === 2 ? idSize : (TYPE_SIZE[fType] ?? 4);
+              need(p, fSz, 'CLASS_DUMP static field value');
               if (fType === 2) { const t = readId(dv, p, idSize); if (t !== 0) staticRootNativeIds.push(t); p += idSize; }
-              else p += (TYPE_SIZE[fType] ?? 4);
+              else p += fSz;
             }
-            // instance fields: u2 nInstance, then [id nameStrId, u1 type]
-            const nInstance = dv.getUint16(p, false); p += 2;
+
+            // instance fields
+            const nInstance = getU16(p, 'CLASS_DUMP nInstance'); p += 2;
+            checkCount(nInstance, p, idSize + 1, 'CLASS_DUMP nInstance');
             const instanceFieldTypes = [];
             for (let i = 0; i < nInstance; i++) {
+              need(p, idSize + 1, 'CLASS_DUMP instance field');
               p += idSize; // nameStringId (we don't need the name, just the type)
               const fType = bytes[p]; p++;
               instanceFieldTypes.push(fType);
             }
             classMeta.set(classObjId, { superId, instanceSize, instanceFieldTypes });
           } else {
-            // Skip all other sub-records. p is already past the subTag byte (incremented above).
-            p = skipSubRecordBody(bytes, dv, subTag, p, idSize);
+            // Skip all other sub-records. p is already past the subTag byte.
+            const newP = skipSubRecordBody(bytes, dv, subTag, p, idSize, bodyEnd);
+            if (newP <= p && newP <= subStart) {
+              // Unknown or unhandled sub-tag: we cannot determine body size → bail out of segment.
+              p = bodyEnd;
+              break;
+            }
+            p = newP;
           }
+          // Prevent runaway: ensure progress
+          if (p < subStart) { p = bodyEnd; break; }
         }
       }
       // All other top-level tags (STACK_TRACE 0x05, STACK_FRAME 0x04, etc.): skip by length.
@@ -312,40 +378,48 @@ function _parseHprofInternal(bytes) {
   for (const seg of heapSegments) {
     let p = seg.start;
     while (p < seg.end) {
+      if (p + 1 > seg.end) break;
       const subTag = bytes[p]; p++;
+      const subStart = p;
       if (subTag === 0x21) {
         // INSTANCE_DUMP
+        need(p, idSize, 'INSTANCE_DUMP id');
         const objId = readId(dv, p, idSize);
         nativeIds.push(objId);
         // skip: stack(4), classObjId(idSize), nBytes(4), fieldBytes(nBytes)
-        p += idSize; // objId already accounted for above after save
-        p += 4; // stack serial
-        p += idSize; // classObjId
-        const nBytes = dv.getUint32(p, false); p += 4;
-        p += nBytes;
+        need(p + idSize, 4 + idSize + 4, 'INSTANCE_DUMP header rest');
+        const nBytes = dv.getUint32(p + idSize + 4 + idSize, false);
+        need(p + idSize + 4 + idSize + 4, nBytes, 'INSTANCE_DUMP field bytes');
+        p += idSize + 4 + idSize + 4 + nBytes;
       } else if (subTag === 0x22) {
         // OBJECT_ARRAY_DUMP
+        need(p, idSize, 'OBJ_ARRAY id');
         const objId = readId(dv, p, idSize);
         nativeIds.push(objId);
-        p += idSize;
-        p += 4; // stack serial
-        const nElems = dv.getUint32(p, false); p += 4;
-        p += idSize; // arrayClassId
-        p += nElems * idSize; // element ids
+        need(p + idSize, 4 + 4 + idSize, 'OBJ_ARRAY header');
+        const nElems = dv.getUint32(p + idSize + 4, false);
+        checkCount(nElems, p + idSize + 4 + 4 + idSize, idSize, 'OBJ_ARRAY nElems');
+        need(p + idSize + 4 + 4 + idSize, nElems * idSize, 'OBJ_ARRAY elems');
+        p += idSize + 4 + 4 + idSize + nElems * idSize;
       } else if (subTag === 0x23) {
         // PRIMITIVE_ARRAY_DUMP
+        need(p, idSize, 'PRIM_ARRAY id');
         const objId = readId(dv, p, idSize);
         nativeIds.push(objId);
-        p += idSize;
-        p += 4; // stack serial
-        const nElems = dv.getUint32(p, false); p += 4;
-        const elemType = bytes[p]; p++;
+        need(p + idSize, 4 + 4 + 1, 'PRIM_ARRAY header');
+        const nElems = dv.getUint32(p + idSize + 4, false);
+        const elemType = bytes[p + idSize + 4 + 4];
         const elemSize = TYPE_SIZE[elemType] ?? 1;
-        p += nElems * elemSize;
+        checkCount(nElems, p + idSize + 4 + 4 + 1, elemSize, 'PRIM_ARRAY nElems');
+        need(p + idSize + 4 + 4 + 1, nElems * elemSize, 'PRIM_ARRAY data');
+        p += idSize + 4 + 4 + 1 + nElems * elemSize;
       } else {
         // GC roots and CLASS_DUMP — skip body
-        p = skipSubRecordBody(bytes, dv, subTag, p, idSize);
+        const newP = skipSubRecordBody(bytes, dv, subTag, p, idSize, seg.end);
+        if (newP <= p && newP <= subStart) { p = seg.end; break; } // unknown sub-tag → bail
+        p = newP;
       }
+      if (p < subStart) { p = seg.end; break; } // no progress guard
     }
   }
 
@@ -392,14 +466,18 @@ function _parseHprofInternal(bytes) {
   for (const seg of heapSegments) {
     let p = seg.start;
     while (p < seg.end) {
+      if (p + 1 > seg.end) break;
       const subTag = bytes[p]; p++;
+      const subStart = p;
 
       if (subTag === 0x21) {
         // INSTANCE_DUMP: id objId, u4 stack, id classObjId, u4 nBytes, fieldBytes[nBytes]
+        need(p, idSize + 4 + idSize + 4, 'INSTANCE_DUMP 2b header');
         const nativeObjId = readId(dv, p, idSize); p += idSize;
         p += 4; // stack serial
         const classObjId = readId(dv, p, idSize); p += idSize;
         const nBytes = dv.getUint32(p, false); p += 4;
+        need(p, nBytes, 'INSTANCE_DUMP 2b field bytes');
         const fieldStart = p;
         p += nBytes;
 
@@ -439,10 +517,13 @@ function _parseHprofInternal(bytes) {
 
       } else if (subTag === 0x22) {
         // OBJECT_ARRAY_DUMP: id objId, u4 stack, u4 nElems, id arrayClassId, elems[nElems*idSize]
+        need(p, idSize + 4 + 4 + idSize, 'OBJ_ARRAY 2b header');
         const nativeObjId = readId(dv, p, idSize); p += idSize;
         p += 4; // stack serial
         const nElems = dv.getUint32(p, false); p += 4;
         const arrayClassId = readId(dv, p, idSize); p += idSize;
+        checkCount(nElems, p, idSize, 'OBJ_ARRAY 2b nElems');
+        need(p, nElems * idSize, 'OBJ_ARRAY 2b elems');
 
         const idx = idToIdx.get(nativeObjId);
         if (idx === undefined) { p += nElems * idSize; continue; }
@@ -497,11 +578,14 @@ function _parseHprofInternal(bytes) {
 
       } else if (subTag === 0x23) {
         // PRIMITIVE_ARRAY_DUMP: id objId, u4 stack, u4 nElems, u1 elemType, data[nElems*size]
+        need(p, idSize + 4 + 4 + 1, 'PRIM_ARRAY 2b header');
         const nativeObjId = readId(dv, p, idSize); p += idSize;
         p += 4; // stack serial
         const nElems = dv.getUint32(p, false); p += 4;
         const elemType = bytes[p]; p++;
         const elemSize = TYPE_SIZE[elemType] ?? 1;
+        checkCount(nElems, p, elemSize, 'PRIM_ARRAY 2b nElems');
+        need(p, nElems * elemSize, 'PRIM_ARRAY 2b data');
 
         const idx = idToIdx.get(nativeObjId);
         if (idx === undefined) { p += nElems * elemSize; continue; }
@@ -527,16 +611,22 @@ function _parseHprofInternal(bytes) {
 
       } else if (subTag >= 0x01 && subTag <= 0x08) {
         // GC root sub-records — collect the object id, skip remaining fields.
+        need(p, idSize, 'GC root id');
         const nativeObjId = readId(dv, p, idSize);
         const rootIdx = idToIdx.get(nativeObjId);
         if (rootIdx !== undefined) rootSet.add(rootIdx);
         // Skip body (already read idSize for the first id; skip the rest)
-        p = skipSubRecordBody(bytes, dv, subTag, p, idSize);
+        const newP = skipSubRecordBody(bytes, dv, subTag, p, idSize, seg.end);
+        if (newP <= p && newP <= subStart) { p = seg.end; break; }
+        p = newP;
 
       } else {
         // Skip CLASS_DUMP and any unknown sub-records
-        p = skipSubRecordBody(bytes, dv, subTag, p, idSize);
+        const newP = skipSubRecordBody(bytes, dv, subTag, p, idSize, seg.end);
+        if (newP <= p && newP <= subStart) { p = seg.end; break; } // unknown sub-tag → bail
+        p = newP;
       }
+      if (p < subStart) { p = seg.end; break; } // no-progress guard
     }
   }
 
@@ -567,6 +657,8 @@ function _parseHprofInternal(bytes) {
 // skipSubRecordBody: given a subTag and position p AFTER the subTag byte was consumed,
 // return the position after this sub-record's body. Does NOT read the subTag again.
 //
+// segEnd is passed so we can throw if the computed end exceeds the segment boundary.
+//
 // GC root sub-records (0x01–0x08): first field is always an object id.
 // Remaining fixed fields per sub-tag:
 //   0x01 JNI_GLOBAL:      id(obj), id(refId)                   → 2 ids
@@ -578,66 +670,92 @@ function _parseHprofInternal(bytes) {
 //   0x07 MONITOR_USED:    id(obj)                              → 1 id
 //   0x08 THREAD_OBJECT:   id(obj), u4(threadSerial), u4(stackSerial) → 1 id + 8 bytes
 
-function skipSubRecordBody(bytes, dv, subTag, p, idSize) {
-  if (subTag === 0x01) { return p + idSize * 2; }           // JNI_GLOBAL: obj id + ref id
-  if (subTag === 0x02) { return p + idSize + 8; }           // JNI_LOCAL: obj id + 2 u4
-  if (subTag === 0x03) { return p + idSize + 8; }           // JAVA_FRAME: obj id + 2 u4
-  if (subTag === 0x04) { return p + idSize + 4; }           // NATIVE_STACK: obj id + 1 u4
-  if (subTag === 0x05) { return p + idSize; }               // STICKY_CLASS: obj id
-  if (subTag === 0x06) { return p + idSize + 4; }           // THREAD_BLOCK: obj id + 1 u4
-  if (subTag === 0x07) { return p + idSize; }               // MONITOR_USED: obj id
-  if (subTag === 0x08) { return p + idSize + 8; }           // THREAD_OBJECT: obj id + 2 u4
+function skipSubRecordBody(bytes, dv, subTag, p, idSize, segEnd) {
+  const len = bytes.length;
+  function guardedEnd(end, ctx) {
+    if (end > len) throw new Error(`hprof: sub-record 0x${subTag.toString(16)} truncated at offset ${p} in ${ctx}`);
+    return end;
+  }
+
+  if (subTag === 0x01) return guardedEnd(p + idSize * 2, 'JNI_GLOBAL');
+  if (subTag === 0x02) return guardedEnd(p + idSize + 8, 'JNI_LOCAL');
+  if (subTag === 0x03) return guardedEnd(p + idSize + 8, 'JAVA_FRAME');
+  if (subTag === 0x04) return guardedEnd(p + idSize + 4, 'NATIVE_STACK');
+  if (subTag === 0x05) return guardedEnd(p + idSize,     'STICKY_CLASS');
+  if (subTag === 0x06) return guardedEnd(p + idSize + 4, 'THREAD_BLOCK');
+  if (subTag === 0x07) return guardedEnd(p + idSize,     'MONITOR_USED');
+  if (subTag === 0x08) return guardedEnd(p + idSize + 8, 'THREAD_OBJECT');
 
   if (subTag === 0x20) {
-    // CLASS_DUMP: id classObjId, u4 stack, 7 ids (super, loader, signer, protDomain, r1, r2 — wait, spec says 6 more), u4 instanceSize, ...
-    // Actual: id classObjId, u4 stack, id super, id loader, id signer, id protDomain, id r1, id r2, u4 instanceSize
-    // = idSize + 4 + 6*idSize + 4 = 7*idSize + 8 before the CP entries
-    let q = p + idSize + 4 + 6 * idSize + 4; // past classObjId+stack+6 more ids+instanceSize
-    // Wait, the layout again per spec:
-    // id classObjId (already at p), u4 stack, id superId, id loader, id signer, id protDomain, id r1, id r2, u4 instanceSize
-    // = 1 id + 4 + 6 ids + 4 = 7 ids + 8 bytes. Since p is already AFTER the subTag but BEFORE classObjId:
-    // actually in the first pass we did: p = pos AFTER subTag, so we do idSize (classObjId) + 4 (stack) + 6*idSize (others) + 4 (instanceSize)
-    // = 7*idSize + 8 total before cpCount
-    q = p + 7 * idSize + 8;
+    // CLASS_DUMP — variable-length skip
+    let q = p + 7 * idSize + 8;
+    if (q + 2 > len) throw new Error(`hprof: CLASS_DUMP truncated at offset ${p}`);
     const cpCount = dv.getUint16(q, false); q += 2;
+    // Validate cpCount against remaining buffer before looping
+    if (q + cpCount * 3 > len) throw new Error(`hprof: CLASS_DUMP cpCount ${cpCount} at offset ${q} too large`);
     for (let i = 0; i < cpCount; i++) {
+      if (q + 3 > len) throw new Error(`hprof: CLASS_DUMP cp entry truncated at offset ${q}`);
       q += 2; // u2 cp index
       const cpType = bytes[q]; q++;
-      q += cpType === 2 ? idSize : (TYPE_SIZE[cpType] ?? 4);
+      const cpSz = cpType === 2 ? idSize : (TYPE_SIZE[cpType] ?? 4);
+      if (q + cpSz > len) throw new Error(`hprof: CLASS_DUMP cp value truncated at offset ${q}`);
+      q += cpSz;
     }
+    if (q + 2 > len) throw new Error(`hprof: CLASS_DUMP nStatic truncated at offset ${q}`);
     const nStatic = dv.getUint16(q, false); q += 2;
+    if (q + nStatic * (idSize + 1) > len) throw new Error(`hprof: CLASS_DUMP nStatic ${nStatic} at offset ${q} too large`);
     for (let i = 0; i < nStatic; i++) {
+      if (q + idSize + 1 > len) throw new Error(`hprof: CLASS_DUMP static field truncated at offset ${q}`);
       q += idSize; // name string id
       const fType = bytes[q]; q++;
-      q += fType === 2 ? idSize : (TYPE_SIZE[fType] ?? 4);
+      const fSz = fType === 2 ? idSize : (TYPE_SIZE[fType] ?? 4);
+      if (q + fSz > len) throw new Error(`hprof: CLASS_DUMP static value truncated at offset ${q}`);
+      q += fSz;
     }
+    if (q + 2 > len) throw new Error(`hprof: CLASS_DUMP nInstance truncated at offset ${q}`);
     const nInstance = dv.getUint16(q, false); q += 2;
+    if (q + nInstance * (idSize + 1) > len) throw new Error(`hprof: CLASS_DUMP nInstance ${nInstance} at offset ${q} too large`);
     q += nInstance * (idSize + 1); // each: id nameStrId + u1 type
     return q;
   }
 
   if (subTag === 0x21) {
     // INSTANCE_DUMP: id objId, u4 stack, id classObjId, u4 nBytes, fieldBytes[nBytes]
+    const hdrEnd = p + idSize + 4 + idSize + 4;
+    if (hdrEnd > len) throw new Error(`hprof: INSTANCE_DUMP header truncated at offset ${p}`);
     const nBytes = dv.getUint32(p + idSize + 4 + idSize, false);
-    return p + idSize + 4 + idSize + 4 + nBytes;
+    const end = hdrEnd + nBytes;
+    if (end > len) throw new Error(`hprof: INSTANCE_DUMP nBytes ${nBytes} at offset ${p} exceeds file`);
+    return end;
   }
 
   if (subTag === 0x22) {
     // OBJECT_ARRAY_DUMP: id objId, u4 stack, u4 nElems, id arrayClassId, elems[nElems*idSize]
+    const hdrEnd = p + idSize + 4 + 4 + idSize;
+    if (hdrEnd > len) throw new Error(`hprof: OBJECT_ARRAY_DUMP header truncated at offset ${p}`);
     const nElems = dv.getUint32(p + idSize + 4, false);
-    return p + idSize + 4 + 4 + idSize + nElems * idSize;
+    const elemsBytes = nElems * idSize;
+    if (nElems > 0 && (elemsBytes / idSize !== nElems || elemsBytes < 0)) throw new Error(`hprof: OBJECT_ARRAY_DUMP nElems ${nElems} overflow`);
+    const end = hdrEnd + elemsBytes;
+    if (end > len) throw new Error(`hprof: OBJECT_ARRAY_DUMP nElems ${nElems} at offset ${p} exceeds file`);
+    return end;
   }
 
   if (subTag === 0x23) {
     // PRIMITIVE_ARRAY_DUMP: id objId, u4 stack, u4 nElems, u1 elemType, data
+    const hdrEnd = p + idSize + 4 + 4 + 1;
+    if (hdrEnd > len) throw new Error(`hprof: PRIMITIVE_ARRAY_DUMP header truncated at offset ${p}`);
     const nElems = dv.getUint32(p + idSize + 4, false);
     const elemType = bytes[p + idSize + 4 + 4];
     const elemSize = TYPE_SIZE[elemType] ?? 1;
-    return p + idSize + 4 + 4 + 1 + nElems * elemSize;
+    const elemsBytes = nElems * elemSize;
+    if (nElems > 0 && Math.floor(elemsBytes / elemSize) !== nElems) throw new Error(`hprof: PRIMITIVE_ARRAY_DUMP nElems ${nElems} overflow`);
+    const end = hdrEnd + elemsBytes;
+    if (end > len) throw new Error(`hprof: PRIMITIVE_ARRAY_DUMP nElems ${nElems} (elemType=${elemType}) at offset ${p} exceeds file`);
+    return end;
   }
 
-  // Unknown sub-tag — we cannot safely skip. Return p (caller will loop forever if body is non-zero).
-  // In practice JDK 25 only emits the known sub-tags above.
+  // Unknown sub-tag — cannot safely skip. Return p unchanged so callers detect no-progress
+  // and bail out of the segment rather than looping forever.
   return p;
 }
-
