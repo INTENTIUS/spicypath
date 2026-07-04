@@ -312,6 +312,7 @@
     import { TreemapView } from './view-treemap.js';
     import { GameView, KONAMI } from './view-vaus.js'; // FG-042
     import { ingestFile, ingestBytes, MAX_INGEST_BYTES } from './ingest.js';
+    import { ingestViaWorker } from './ingest-client.js';
     import { exportSpeedscope, exportFolded, exportMarkdown } from './export.js';
     import { buildDiff } from './diff.js';
     import { renderSVG } from './render-svg.js';
@@ -886,28 +887,28 @@
       if (!_lastInput) { info.textContent = 'nothing to re-load'; return; }
       const { name, bytes } = _lastInput;
       info.textContent = `loading ${name} (over the size limit)…`;
-      try { loadProfile(await ingestBytes(name, bytes, { force: true }), name); }
+      try { loadProfile(await ingestViaWorker(name, bytes, { force: true }), name); }
       catch (e) { info.textContent = `failed to load ${name}: ${e.message}`; }
     }
     async function loadSample(path) {
       const url = path; if (!url) return;
       const name = url.split('/').pop();
-      info.textContent = `loading ${name}…`;
+      info.textContent = `parsing ${name}…`;
       try {
         const b = new Uint8Array(await (await fetch(url)).arrayBuffer());
         _hashSource = { type: 'sample', path: url };
         _lastInput = { name, bytes: b };
-        loadProfile(await ingestBytes(name, b), name);
+        loadProfile(await ingestViaWorker(name, b), name);
       }
       catch (e) { info.textContent = `drop a profile to begin (${e.message})`; }
     }
     async function openFile(f) {
-      info.textContent = `loading ${f.name}…`;
+      info.textContent = `parsing ${f.name}…`;
       try {
         _hashSource = null; // dropped file: not re-fetchable
         const bytes = new Uint8Array(await f.arrayBuffer());
         _lastInput = { name: f.name, bytes };
-        loadProfile(await ingestBytes(f.name, bytes), f.name);
+        loadProfile(await ingestViaWorker(f.name, bytes), f.name);
       }
       catch (e) { info.textContent = `failed to load ${f.name}: ${e.message}`; }
     }
@@ -929,7 +930,8 @@
         const bytes = new Uint8Array(await res.arrayBuffer());
         _hashSource = { type: 'url', url };
         _lastInput = { name, bytes };
-        loadProfile(await ingestBytes(name, bytes), name);
+        info.textContent = `parsing ${name}…`;
+        loadProfile(await ingestViaWorker(name, bytes), name);
       } catch (e) { info.textContent = `failed to open ${name}: ${e.message}`; }
     }
     document.getElementById('ou-open').onclick = () => { closeUrlDialog(); doOpenUrl(ouUrl.value); };

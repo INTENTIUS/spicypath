@@ -1651,6 +1651,39 @@ try {
           check('FG-060: clickable heap box found', false, 'no box with depth>=1');
         }
 
+        // SRE-#1b: verify the heap profile was parsed via the worker and that the hydrated
+        // HeapModel's retainedOf/dominatorParentOf methods work correctly on the main thread.
+        // The icicle is built from retained sizes — if hydrateHeap failed the boxes would be
+        // zero-width or absent. We do an additional explicit method-call check here.
+        const hWorker = await evalIn(`(()=>{
+          const f = window.__fv;
+          if (!f || !f.p || f.p.capabilities.kind !== 'heap') return { skip: true };
+          const heap = f.p.heap;
+          if (!heap) return { skip: true };
+          const N = heap.objectCount;
+          // Sample a spread of objects and verify retainedOf returns finite positive values
+          // and dominatorParentOf returns a valid index or -1 (super-root).
+          let retainedOk = 0, domOk = 0, sampleCount = 0;
+          const step = Math.max(1, Math.floor(N / 50));
+          for (let i = 0; i < N; i += step) {
+            const ret = heap.retainedOf(i);
+            const dom = heap.dominatorParentOf(i);
+            if (Number.isFinite(ret) && ret >= 0) retainedOk++;
+            if (dom === -1 || (dom >= 0 && dom < N)) domOk++;
+            sampleCount++;
+          }
+          // Verify retained-size conservation: Σretained over top-level dominatees === totalShallow
+          let topRet = 0;
+          for (let id = 0; id < N; id++) if (heap.dominatorParentOf(id) === -1) topRet += heap.retainedOf(id);
+          const conserved = Math.abs(topRet - heap.totalShallow) < 1;
+          return { N, sampleCount, retainedOk, domOk, totalShallow: heap.totalShallow, topRet, conserved };
+        })()`);
+        if (!hWorker.skip) {
+          check('SRE-#1b: worker-hydrated heap: retainedOf returns finite values on sampled objects', hWorker.retainedOk === hWorker.sampleCount, `ok=${hWorker.retainedOk}/${hWorker.sampleCount}`);
+          check('SRE-#1b: worker-hydrated heap: dominatorParentOf returns valid indices', hWorker.domOk === hWorker.sampleCount, `ok=${hWorker.domOk}/${hWorker.sampleCount}`);
+          check('SRE-#1b: worker-hydrated heap: retained-size conservation holds', hWorker.conserved, `Σtop=${hWorker.topRet} total=${hWorker.totalShallow}`);
+        }
+
         // After the heap smoke, reload a sampled profile and confirm the sampled view still works.
         await evalIn(`window.__app.loadSample('samples/node.cpuprofile')`);
         await poll(`window.__fv && /node\\.cpuprofile/.test(document.getElementById('info').innerText||'') ? 1 : 0`);

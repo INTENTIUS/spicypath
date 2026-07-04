@@ -34,6 +34,99 @@
 
 import { computeHeapDominators } from './heap-dominators.js'; // FG-059: dominators + retained size
 
+// ── hydrateHeap(raw) ─────────────────────────────────────────────────────────────────────────
+// Reconstruct a full HeapModel object (identical public API to parseHprof's heap) from the plain
+// `raw` data object produced by parseHprofRaw(). Used by the ingest-client to cross the Worker
+// boundary: the worker sends raw arrays (structured-cloneable) and the main thread rehydrates them.
+//
+// raw shape:
+//   { kind:'heap', objectCount, totalShallow, roots, classNames, classIdxOf (Int32Array),
+//     shallows (Int32Array), refsOffset (Int32Array), refsLen (Int32Array), refsFlat (Int32Array),
+//     idom (Int32Array), retained (Float64Array), superRoot,
+//     stringTable, funcTable: { name, file, line }, stackTable: { frame: { length } } }
+export function hydrateHeap(raw) {
+  const {
+    objectCount: N, totalShallow, roots,
+    classNames, classIdxOf, shallows,
+    refsOffset, refsLen, refsFlat,
+    idom, retained, superRoot,
+    stringTable, funcTable, stackTable,
+  } = raw;
+
+  // Reconstruct refsOf from the flattened CSR representation
+  function refsOf(id) {
+    const off = refsOffset[id], len = refsLen[id];
+    const out = [];
+    for (let i = 0; i < len; i++) out.push(refsFlat[off + i]);
+    return out;
+  }
+
+  const heap = {
+    objectCount: N,
+    totalShallow,
+    roots,
+
+    byClass() {
+      const classCounts  = new Int32Array(classNames.length);
+      const classShallow = new Float64Array(classNames.length);
+      for (let i = 0; i < N; i++) {
+        const ci = classIdxOf[i];
+        if (ci >= 0) { classCounts[ci]++; classShallow[ci] += shallows[i]; }
+      }
+      const result = [];
+      for (let ci = 0; ci < classNames.length; ci++) {
+        if (classCounts[ci] > 0) result.push({ name: classNames[ci], count: classCounts[ci], shallow: classShallow[ci] });
+      }
+      return result;
+    },
+
+    objectsOfClass(nameSuffix) {
+      const out = [];
+      for (let i = 0; i < N; i++) {
+        const ci = classIdxOf[i];
+        if (ci >= 0 && classNames[ci].endsWith(nameSuffix)) out.push(i);
+      }
+      return out;
+    },
+
+    shallowOf(id) { return shallows[id] ?? 0; },
+    refsOf,
+
+    className(id) {
+      const ci = classIdxOf[id];
+      return ci >= 0 ? classNames[ci] : '';
+    },
+
+    classIndexOf(id) {
+      return (id >= 0 && id < N) ? classIdxOf[id] : -1;
+    },
+
+    // FG-059: dominators + retained size — already precomputed in raw (by the worker or inline).
+    // No lazy recomputation needed here; just read from the pre-computed arrays.
+    _dom: null, // kept for structural parity but not used (idom/retained already loaded)
+    _ensureDom() {
+      // Wrap the raw arrays into the shape computeHeapDominators returns.
+      if (!this._dom) this._dom = { idom, retained, superRoot };
+      return this._dom;
+    },
+    retainedOf(id) { return retained[id] ?? 0; },
+    dominatorParentOf(id) {
+      const p = idom[id];
+      return p === superRoot ? -1 : p;
+    },
+  };
+
+  return {
+    capabilities: { kind: 'heap', weightTypes: ['retained_bytes'], hasTiming: false, isDiff: false },
+    stringTable,
+    funcTable,
+    stackTable,
+    threads: [],
+    metrics: [],
+    heap,
+  };
+}
+
 // Basic type code sizes (bytes). Type code 2 = object ref (idSize, handled separately).
 const TYPE_SIZE = { 4: 1, 5: 2, 6: 4, 7: 8, 8: 1, 9: 2, 10: 4, 11: 8 };
 
@@ -49,7 +142,66 @@ function readId(dv, pos, idSize) {
   return hi * 4294967296 + lo;
 }
 
+// ── parseHprofRaw(bytes) ─────────────────────────────────────────────────────────────────────
+// Like parseHprof but returns a SERIALIZABLE `raw` object instead of a method-wrapped HeapModel.
+// The raw object can cross a Worker boundary (structured clone + transfer of typed arrays).
+// Dominators are precomputed here so the main thread never needs to recompute them.
+export function parseHprofRaw(bytes) {
+  const parsed = _parseHprofInternal(bytes);
+  const { N, totalShallow, roots, classNames, classIdxOf, shallows, refsPerObj } = parsed;
+
+  // Flatten refsPerObj into a compact CSR (Compressed Sparse Row) representation for transfer.
+  // refsOffset[i] = start index in refsFlat; refsLen[i] = count; refsFlat = concatenated refs.
+  const refsOffset = new Int32Array(N);
+  const refsLen    = new Int32Array(N);
+  let totalRefs = 0;
+  for (let i = 0; i < N; i++) { refsOffset[i] = totalRefs; const r = refsPerObj[i]; refsLen[i] = r.length; totalRefs += r.length; }
+  const refsFlat = new Int32Array(totalRefs);
+  for (let i = 0; i < N; i++) { const r = refsPerObj[i]; for (let j = 0; j < r.length; j++) refsFlat[refsOffset[i] + j] = r[j]; }
+
+  // Precompute dominators + retained size (FG-059). The main thread will read these directly.
+  const dom = computeHeapDominators(N, roots, (id) => refsPerObj[id] ?? [], (id) => shallows[id] ?? 0);
+
+  // Build the synthetic sampled-surface arrays that the view machinery needs.
+  const C = classNames.length;
+  const stringTable = classNames.slice();
+  const funcTable = {
+    name: Array.from({ length: C }, (_, i) => i),
+    file: new Array(C).fill(-1),
+    line: new Array(C).fill(-1),
+  };
+  const stackTable = { frame: { length: N } };
+
+  return {
+    kind: 'heap',
+    objectCount: N,
+    totalShallow,
+    roots,
+    classNames,
+    classIdxOf,
+    shallows,
+    refsOffset,
+    refsLen,
+    refsFlat,
+    idom: dom.idom,
+    retained: dom.retained,
+    superRoot: dom.superRoot,
+    stringTable,
+    funcTable,
+    stackTable,
+  };
+}
+
+// parseHprof is kept as-is (same output as before): it now delegates to parseHprofInternal
+// for the parse, then builds the method-wrapped model directly. Node tests + the parse-hprof-test
+// all use this entry point and must continue to work unchanged.
 export function parseHprof(bytes) {
+  return hydrateHeap(parseHprofRaw(bytes));
+}
+
+// ── Internal two-pass parser ─────────────────────────────────────────────────────────────────
+// Returns the raw arrays that both parseHprof (via hydrateHeap) and parseHprofRaw use.
+function _parseHprofInternal(bytes) {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
   // Parse header: NUL-terminated version string, then u4 idSize, u8 timestamp.
@@ -406,110 +558,8 @@ export function parseHprof(bytes) {
     if (refsPerObj[i] === undefined) refsPerObj[i] = [];
   }
 
-  // ── Build byClass grouping ───────────────────────────────────────────────────────────────────
-  // Group objects by classIdx → { name, count, shallow }
-  const classCounts  = new Int32Array(classNames.length);
-  const classShallow = new Float64Array(classNames.length); // use float64 to avoid 32-bit overflow for large heaps
-
-  for (let i = 0; i < N; i++) {
-    const ci = classIdxOf[i];
-    if (ci >= 0) {
-      classCounts[ci]++;
-      classShallow[ci] += shallows[i];
-    }
-  }
-
-  // ── HeapModel ────────────────────────────────────────────────────────────────────────────────
-  const heap = {
-    objectCount: N,
-    totalShallow,
-    roots,
-
-    byClass() {
-      const result = [];
-      for (let ci = 0; ci < classNames.length; ci++) {
-        if (classCounts[ci] > 0) {
-          result.push({ name: classNames[ci], count: classCounts[ci], shallow: classShallow[ci] });
-        }
-      }
-      return result;
-    },
-
-    objectsOfClass(nameSuffix) {
-      const out = [];
-      for (let i = 0; i < N; i++) {
-        const ci = classIdxOf[i];
-        if (ci >= 0 && classNames[ci].endsWith(nameSuffix)) out.push(i);
-      }
-      return out;
-    },
-
-    shallowOf(id) {
-      return shallows[id] ?? 0;
-    },
-
-    refsOf(id) {
-      return refsPerObj[id] ?? [];
-    },
-
-    className(id) {
-      const ci = classIdxOf[id];
-      return ci >= 0 ? classNames[ci] : '';
-    },
-
-    // FG-059: dominators + retained size, computed once on first use (a histogram-only caller
-    // never pays for it). `_dom` memoizes { idom, retained, superRoot }.
-    _dom: null,
-    _ensureDom() {
-      if (!this._dom) this._dom = computeHeapDominators(N, roots, (id) => refsPerObj[id] ?? [], (id) => shallows[id] ?? 0);
-      return this._dom;
-    },
-    retainedOf(id) {
-      return this._ensureDom().retained[id] ?? 0;
-    },
-    dominatorParentOf(id) {
-      const d = this._ensureDom();
-      const p = d.idom[id];
-      return p === d.superRoot ? -1 : p;
-    },
-  };
-
-  // FG-060: add a dominator-tree lookup so callnode.js can map object id → class index.
-  // classIdxOf is already populated above (dense index per object into classNames[]).
-  heap.classIndexOf = (id) => (id >= 0 && id < N) ? classIdxOf[id] : -1;
-
-  // FG-060: synthetic sampled-compatible surface so FlameView / funcName / colorForFunc work
-  // without changes.  One entry per class (matching classNames[]); objects are nodes in the
-  // dominator-tree ct, so func[node] === classIndexOf(node) maps node → class slot.
-  //   stringTable  = the class-name array (funcName reads stringTable[funcTable.name[func]])
-  //   funcTable    = { name:[0..C-1], file:[-1…], line:[-1…] } — identity mapping (name[i]=i)
-  //   threads      = []  (heap has no sampled-call threads; _resolveThreadArg returns 0)
-  //   metrics      = []  (no metric lanes)
-  //   capabilities.weightTypes = ['retained_bytes'] only (shallow is NOT monotone; it shows as
-  //                              `self` in the detail panel)
-  //   capabilities.kind        = 'heap'  (already set; keep; guards every heap branch)
-  const C = classNames.length;
-  const stringTable = classNames.slice(); // a copy; funcName(p, ci) === classNames[ci]
-  const funcTable = {
-    name: Array.from({ length: C }, (_, i) => i), // name[i] = i → stringTable[i] = classNames[i]
-    file: new Array(C).fill(-1),                   // no source file for heap classes
-    line: new Array(C).fill(-1),                   // no source line
-  };
-
-  // stackTable is not used by the heap ct branch but several code paths (info bar,
-  // fuzz invariant, export) read stackTable.frame.length to get the node count.
-  // We set it to the object count so those paths report a meaningful number.
-  const stackTable = { frame: { length: N } };
-
-  return {
-    capabilities: { kind: 'heap', weightTypes: ['retained_bytes'], hasTiming: false, isDiff: false },
-    stringTable,
-    funcTable,
-    stackTable,
-    threads: [],
-    metrics: [],
-    heap,
-  };
+  // Return the raw parsed data for use by both parseHprof (via hydrateHeap) and parseHprofRaw.
+  return { N, totalShallow, roots, classNames, classIdxOf, shallows, refsPerObj };
 }
 
 // ── Skip helpers for heap-dump sub-records ────────────────────────────────────────────────────
