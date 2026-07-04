@@ -11,17 +11,47 @@ import { parseGeckoText } from './parse-gecko.js';
 import { parseJfrBytes } from './parse-jfr.js';
 import { parseHprof } from './parse-hprof.js';
 
-async function gunzipIfNeeded(bytes) {
+// Safety ceiling. Parsing + model-building runs on the main thread, so a huge (or gzip-bomb)
+// input freezes the tab or exhausts memory. Refuse anything over the cap with a clear, overridable
+// error rather than wedging the browser. Generous by default — this is a catastrophe guard, not a
+// responsiveness one. Override per-call with opts.force (or opts.maxBytes to change the cap).
+export const MAX_INGEST_BYTES = 512 * 1024 * 1024; // 512 MB (decompressed)
+
+export class ProfileTooLargeError extends Error {
+  constructor(size, cap, decompressed) {
+    const mb = (n) => Math.round(n / 1048576);
+    super(`Profile is ${mb(size)} MB${decompressed ? ' decompressed' : ''}, over the ${mb(cap)} MB safety limit — parsing was skipped to keep the tab responsive. Use "Load anyway" (⌘K) to override.`);
+    this.name = 'ProfileTooLargeError';
+    this.tooLarge = true;
+    this.size = size;
+  }
+}
+
+// Gunzip with a hard cap on the DECOMPRESSED size, streamed so a gzip bomb is aborted early
+// (never fully materialized) rather than after allocating gigabytes.
+async function gunzipIfNeeded(bytes, cap) {
   if (bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
-    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-    return new Uint8Array(await new Response(stream).arrayBuffer());
+    const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+    const chunks = []; let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > cap) { try { await reader.cancel(); } catch { /* ignore */ } throw new ProfileTooLargeError(total, cap, true); }
+      chunks.push(value);
+    }
+    const out = new Uint8Array(total); let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.length; }
+    return out;
   }
   return bytes;
 }
 
 export async function ingestBytes(name, bytes, opts = {}) {
   const lower = (name || '').toLowerCase();
-  const data = await gunzipIfNeeded(bytes);
+  const cap = opts.maxBytes || MAX_INGEST_BYTES;
+  const data = await gunzipIfNeeded(bytes, opts.force ? Infinity : cap);
+  if (!opts.force && data.length > cap) throw new ProfileTooLargeError(data.length, cap, data !== bytes);
 
   // JFR: magic bytes 46 4C 52 00 ('FLR\0') at offset 0 — check before other binary formats.
   if (data.length >= 4 && data[0] === 0x46 && data[1] === 0x4c && data[2] === 0x52 && data[3] === 0x00) return parseJfrBytes(data);

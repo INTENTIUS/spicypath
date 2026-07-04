@@ -311,7 +311,7 @@
     import { GraphView } from './view-callgraph.js';
     import { TreemapView } from './view-treemap.js';
     import { GameView, KONAMI } from './view-vaus.js'; // FG-042
-    import { ingestFile, ingestBytes } from './ingest.js';
+    import { ingestFile, ingestBytes, MAX_INGEST_BYTES } from './ingest.js';
     import { exportSpeedscope, exportFolded, exportMarkdown } from './export.js';
     import { buildDiff } from './diff.js';
     import { renderSVG } from './render-svg.js';
@@ -880,6 +880,15 @@
       if (!_restoringHash) _scheduleHashWrite();
     }
 
+    // Remember the last raw input so "Load anyway" can re-ingest over the size limit (FG safety ceiling).
+    let _lastInput = null;
+    async function forceLoadLast() {
+      if (!_lastInput) { info.textContent = 'nothing to re-load'; return; }
+      const { name, bytes } = _lastInput;
+      info.textContent = `loading ${name} (over the size limit)…`;
+      try { loadProfile(await ingestBytes(name, bytes, { force: true }), name); }
+      catch (e) { info.textContent = `failed to load ${name}: ${e.message}`; }
+    }
     async function loadSample(path) {
       const url = path; if (!url) return;
       const name = url.split('/').pop();
@@ -887,6 +896,7 @@
       try {
         const b = new Uint8Array(await (await fetch(url)).arrayBuffer());
         _hashSource = { type: 'sample', path: url };
+        _lastInput = { name, bytes: b };
         loadProfile(await ingestBytes(name, b), name);
       }
       catch (e) { info.textContent = `drop a profile to begin (${e.message})`; }
@@ -895,7 +905,9 @@
       info.textContent = `loading ${f.name}…`;
       try {
         _hashSource = null; // dropped file: not re-fetchable
-        loadProfile(await ingestFile(f), f.name);
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        _lastInput = { name: f.name, bytes };
+        loadProfile(await ingestBytes(f.name, bytes), f.name);
       }
       catch (e) { info.textContent = `failed to load ${f.name}: ${e.message}`; }
     }
@@ -916,6 +928,7 @@
         if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
         const bytes = new Uint8Array(await res.arrayBuffer());
         _hashSource = { type: 'url', url };
+        _lastInput = { name, bytes };
         loadProfile(await ingestBytes(name, bytes), name);
       } catch (e) { info.textContent = `failed to open ${name}: ${e.message}`; }
     }
@@ -1121,6 +1134,8 @@
     // test hook (test/browser.ts fuzzer) — drives transitions without file dialogs
     window.__app = {
       setMode, setViewType, resetView, loadSample, setTheme: applyTheme, listThemes,
+      forceLoadLast, // FG safety ceiling: re-ingest the last input over the size limit
+      ingestMaxBytes: () => MAX_INGEST_BYTES, // test hook
       // FG-053: thread selector API
       setThread, listThreads,
       fetchPprofUrl: (url, seconds = 5) => doFetchPprof(url, seconds),
@@ -1358,6 +1373,7 @@
       const c = [];
       c.push(['Open profile…', () => document.getElementById('file').click()]);
       c.push(['Open from URL…', () => openUrlDialog()]);
+      if (_lastInput) c.push(['Load last profile anyway (over size limit)', () => forceLoadLast()]);
       c.push(['Load source files…', () => document.getElementById('file-src').click()]);
       c.push(['Load source maps (.map)…', () => document.getElementById('file-map').click()]);
       c.push(['Connect to a profile source…', () => openConnect()]);
