@@ -1,0 +1,31 @@
+# Security headers for spicypath — applied to all Workers Static Assets responses.
+# Mechanism: Workers Static Assets honours a _headers file in the assets directory
+# (same format as Cloudflare Pages). See:
+#   https://developers.cloudflare.com/workers/static-assets/headers/
+#
+# CSP design notes:
+#   'unsafe-inline' for script-src and style-src is unavoidable without a build step.
+#   spicypath is zero-build: the entire app lives in a single inline <script type="module">
+#   block and uses inline style attributes for dynamic theming. Introducing nonces or
+#   hashes would require either a server-side template (breaking the static-assets model)
+#   or a build step (explicitly out of scope). The tradeoff is documented here; all other
+#   directives are locked down.
+#
+#   connect-src allows https: and http: (not just 'self') because two features require it:
+#     • "Open from URL" (FG-043) fetches arbitrary user-supplied URLs via the browser.
+#     • Live-pprof source adapters (source-pyroscope.js, source-parca.js) poll user-
+#       configured endpoints that may be on any host or port.
+#   Tightening connect-src to 'self' would silently break both features.
+#
+#   worker-src 'self' covers the ingest-worker.js module Worker constructed inline
+#   via new Worker('./ingest-worker.js', { type: 'module' }).
+#
+#   img-src includes data: because the favicon is a data: URI.
+#
+#   object-src, base-uri, frame-ancestors, and form-action are all locked to 'none'/'self'
+#   — spicypath embeds nothing, is embedded nowhere, and has no forms.
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; worker-src 'self'; connect-src 'self' https: http:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  X-Frame-Options: DENY

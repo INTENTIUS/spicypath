@@ -315,6 +315,7 @@
     import { ingestViaWorker } from './ingest-client.js';
     import { exportSpeedscope, exportFolded, exportMarkdown } from './export.js';
     import { buildDiff } from './diff.js';
+    import { encodeHashState, decodeHashState } from './urlstate.js'; // FG-029
     import { renderSVG } from './render-svg.js';
     import { layout } from './layout.js';
     import { buildCallNodeTable, mergedThread } from './callnode.js';
@@ -586,7 +587,7 @@
         state.srcType = _hashSource.type; // 'sample' | 'live' | 'url' — disambiguates on restore
         if (_hashSource.type === 'live') state.srcSec = _hashSource.seconds;
       }
-      const encoded = btoa(JSON.stringify(state));
+      const encoded = encodeHashState(state);
       history.replaceState(null, '', '#' + encoded);
     }
     function _scheduleHashWrite() {
@@ -597,7 +598,7 @@
     function _readHash() {
       const h = location.hash.slice(1);
       if (!h) return null;
-      try { return JSON.parse(atob(h)); } catch { return null; }
+      return decodeHashState(h);
     }
     // _hashSource tracks what kind of source is active (for round-trip URLs).
     // null = dropped local file (cannot be re-fetched)
