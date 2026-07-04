@@ -1,4 +1,5 @@
-// Node file wrapper. Pure core: parse-folded.js
+// Node file wrapper + self-test. Pure core: parse-folded.js
+// Renamed from parse-folded.ts so the CI glob (test/*-test.ts) auto-picks it up.
 import { readFileSync } from 'node:fs';
 import { parseFoldedText } from '../src/parse-folded.js';
 import { fmtWeight } from '../src/export.js';
@@ -6,7 +7,7 @@ import type { Profile } from '../src/model.ts';
 export function parseFolded(path: string): Profile { return parseFoldedText(readFileSync(path, 'utf8')) as Profile; }
 
 // FG-048: self-test — run only when invoked directly (not when imported by golden.ts)
-if (process.argv[1] && process.argv[1].endsWith('parse-folded.ts')) {
+if (process.argv[1] && (process.argv[1].endsWith('parse-folded-test.ts') || process.argv[1].endsWith('parse-folded.ts'))) {
   let failures = 0;
   const check = (name: string, ok: boolean, detail: string) => {
     console.log(`  ${ok ? '✓' : '✗'} ${name} — ${detail}`);

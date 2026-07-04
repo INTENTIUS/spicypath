@@ -12,7 +12,7 @@ import { emitPprof } from './emit/emit-pprof.js';
 import { emitOtlp } from './emit/emit-otlp.js';
 import { emitPerfScript } from './emit/emit-perf.js';
 import { emitGecko } from './emit/emit-gecko.js';
-import { parseFolded } from './parse-folded.ts';
+import { parseFolded } from './parse-folded-test.ts';
 import { parsePerf } from './parse-perf.ts';
 import { parseSpeedscope } from './parse-speedscope.ts';
 import { parseCpuProfile } from './parse-cpuprofile.ts';

@@ -33,13 +33,18 @@ jobs:
       - name: node test suite
         run: |
           set -e
-          for t in run golden ingest-test export-test diff-test otlp-test \
-                   sandwich-test sourceline-test metrics-window-test adapters-test \
-                   escape-test color-test theme-test vaus-test treemap-layout-test \
-                   parse-sample-test parse-jfr-test parse-hprof-test ingest-ceiling-test; do
-            echo "── node test/$t.ts"
-            node "test/$t.ts"
+          # Glob: every test/*-test.ts auto-runs without a hand-maintained list.
+          # run.ts and golden.ts are real tests but named before the -test.ts
+          # convention was established; they stay explicit rather than renamed
+          # to avoid churning references throughout the emit/ and scene.js files.
+          for f in test/*-test.ts; do
+            echo "── $f"
+            node "$f"
           done
+          echo "── test/run.ts"
+          node test/run.ts
+          echo "── test/golden.ts"
+          node test/golden.ts
 
   # Real-Chrome interaction checks (CDP). The system Chrome is installed and its path passed
   # to the harness via CHROME_PATH.
