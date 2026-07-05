@@ -160,9 +160,37 @@
     #openurl button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
     #st-live { display: none; background: #1a4a2e; border-color: #2d7a4f; color: #4ade80; }
     #st-live.on { display: inline-block; } /* shown while a live source is active (overrides the base none) */
+    /* unhandled-error banner (client-side only; fixed colours so it shows even if theming failed) */
+    #errbar { position: fixed; left: 0; right: 0; bottom: 0; display: none; align-items: center; gap: 10px; padding: 8px 12px; background: #4a1414; color: #ffd7d7; border-top: 1px solid #7a2020; font: 12px Menlo, Consolas, monospace; z-index: 20; }
+    #errbar.on { display: flex; }
+    #errbar .errmsg { flex: 1; white-space: pre-wrap; overflow: hidden; text-overflow: ellipsis; max-height: 4.5em; }
+    #errbar button { background: #7a2020; color: #ffd7d7; border: 0; border-radius: 4px; padding: 3px 9px; cursor: pointer; font: inherit; white-space: nowrap; }
+    #errbar button:hover { background: #9a3030; }
   </style>
 </head>
 <body>
+  <!-- Global error surfacing (SRE observability): a client-side tool has no server logs, so an
+       unhandled error would wedge the tab silently. Catch it here (registered before the app module
+       so it also catches init failures) and show it in a dismissible banner with a copy button.
+       Nothing is sent anywhere — this only makes a crash visible so the user can report it. -->
+  <script>
+    (function () {
+      let last = '';
+      function bar() { let b = document.getElementById('errbar'); if (!b) { b = document.createElement('div'); b.id = 'errbar'; (document.body || document.documentElement).appendChild(b); } return b; }
+      function show(msg, detail) {
+        msg = String(msg || 'error'); if (msg === last) return; last = msg; // dedupe a repeating error
+        const b = bar(); b.textContent = '';
+        const s = document.createElement('span'); s.className = 'errmsg'; s.textContent = '⚠ ' + msg;
+        const c = document.createElement('button'); c.textContent = 'copy'; c.onclick = () => { try { navigator.clipboard.writeText(detail || msg); c.textContent = 'copied ✓'; } catch (_) { c.textContent = 'copy failed'; } };
+        const x = document.createElement('button'); x.textContent = 'dismiss'; x.onclick = () => { b.classList.remove('on'); last = ''; };
+        b.appendChild(s); b.appendChild(c); b.appendChild(x); b.classList.add('on');
+        if (window.console) console.error('[spicypath]', msg, detail || '');
+      }
+      addEventListener('error', (e) => { const er = e.error; show((er && er.message) || e.message || 'script error', (er && er.stack) || ((e.message || '') + ' @ ' + (e.filename || '?') + ':' + (e.lineno || '?'))); });
+      addEventListener('unhandledrejection', (e) => { const r = e.reason; show((r && r.message) || String(r), (r && r.stack) || String(r)); });
+      window.__errbar = { show }; // test hook
+    })();
+  </script>
   <canvas id="cv"></canvas>
   <div id="legend"></div>
   <div id="detail"></div>

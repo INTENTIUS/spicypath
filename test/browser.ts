@@ -1786,6 +1786,27 @@ try {
   await evalIn(`window.__app.setViewType('flame'); window.__app.resetView();`);
   await poll(`window.__fv && window.__fv.constructor.name==='FlameView' ? 1 : 0`);
 
+  // --- SRE observability: unhandled errors surface in a dismissible banner (client-side only) ---
+  // Use synthetic error/rejection events so no real uncaught exception pollutes the page-error tracker.
+  {
+    const hidden0 = await evalIn(`(()=>{const b=document.getElementById('errbar');return b?b.classList.contains('on'):false;})()`);
+    check('errbar: hidden during normal operation', hidden0 === false, `on=${hidden0}`);
+
+    await evalIn(`window.dispatchEvent(new ErrorEvent('error',{message:'sre-err-test',error:new Error('sre-err-test')}))`);
+    await sleep(30);
+    const e1 = await evalIn(`(()=>{const b=document.getElementById('errbar');return {on:b.classList.contains('on'),msg:/sre-err-test/.test(b.textContent),copy:[...b.querySelectorAll('button')].some(x=>x.textContent==='copy'),dismiss:[...b.querySelectorAll('button')].some(x=>x.textContent==='dismiss')};})()`);
+    check('errbar: window error surfaces with copy + dismiss', e1.on && e1.msg && e1.copy && e1.dismiss, JSON.stringify(e1));
+
+    await evalIn(`[...document.querySelectorAll('#errbar button')].find(b=>b.textContent==='dismiss').click()`);
+    await sleep(20);
+    check('errbar: dismiss hides the banner', (await evalIn(`document.getElementById('errbar').classList.contains('on')`)) === false);
+
+    await evalIn(`window.dispatchEvent(new PromiseRejectionEvent('unhandledrejection',{reason:new Error('sre-rej-test'),promise:Promise.resolve()}))`);
+    await sleep(30);
+    check('errbar: unhandledrejection surfaces too', await evalIn(`document.getElementById('errbar').classList.contains('on') && /sre-rej-test/.test(document.getElementById('errbar').textContent)`));
+    await evalIn(`[...document.querySelectorAll('#errbar button')].find(b=>b.textContent==='dismiss').click()`);
+  }
+
 } catch (e: any) {
   failures++;
   console.log('  ✗ harness error —', e?.message || e);
