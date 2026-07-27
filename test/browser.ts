@@ -1491,6 +1491,12 @@ try {
       check('FG-065: markers survive a mode round-trip (rebuild re-applies)', survived === 1, `survived=${survived}`);
       const mkInHash = await evalIn(`(()=>{ try { const s = JSON.parse(atob(location.hash.slice(1))); return Array.isArray(s.mk) && s.mk.length === 2 ? 1 : 0; } catch { return 0; } })()`);
       check('FG-065: markers round-trip into location.hash (mk)', mkInHash === 1, `mkInHash=${mkInHash}`);
+      // A restored search must be VISIBLE: the pill shows so the active filter has a cause.
+      await evalIn(`window.__app.applyHashState({ vt: 'flame', mode: 'chart', q: 'file:zzz-no-match' })`);
+      await sleep(60);
+      const pillShown = await evalIn(`document.getElementById('searchpill').classList.contains('on') && window.__fv.matchedFuncs && window.__fv.matchedFuncs.size === 0 ? 1 : 0`);
+      check('restored q shows the search pill (0-match dim has a visible cause)', pillShown === 1, `pillShown=${pillShown}`);
+      await evalIn(`document.getElementById('search').value=''; window.__fv.setSearch(''); document.getElementById('searchpill').classList.remove('on');`);
     } else {
       check('FG-065: fixture has a chart (needed for marker test)', false, 'no chart — test skipped');
     }
