@@ -62,6 +62,7 @@ export class BaseView {
     this.hoverTime = null;    // time value when hovering a metric lane (FG-025 pass 2); null otherwise
     this.brush = null;        // FG-025 pass 3: active time-range brush [tb0, tb1] or null
     this.brushFuncs = null;   // FG-025 pass 3: Set of func indices lit by the brush, or null
+    this.markers = [];        // FG-065: [{ time, label, color? }] against the thread's time origin; drawn in chart mode only
     this.contentTop = 0;      // y-offset of the main content (MINIMAP_H + AXIS_H when chrome shows)
     this.miniDrag = null;
     this.diffMax = 0;
@@ -948,6 +949,33 @@ export class FlameView extends BaseView {
     ctx.beginPath(); ctx.moveTo(0, lastLaneBot - 0.5); ctx.lineTo(w, lastLaneBot - 0.5); ctx.stroke();
   }
 
+  // FG-065: replace the marker list and repaint. Markers live on the shell (index.html) as
+  // the source of truth — a rebuild constructs a fresh view, so the shell re-applies them.
+  setMarkers(list) { this.markers = Array.isArray(list) ? list : []; this._schedule(); }
+
+  // FG-065: labeled vertical annotations on the time axis. Timeline (chart) only — in any
+  // other mode a vertical position on the x-axis means nothing, so they hide with the mode.
+  // A marker carries no width and paints AFTER the boxes: frame geometry is untouched.
+  _drawMarkers() {
+    if (this.mode !== 'chart' || !this.markers.length) return;
+    const ctx = this.ctx;
+    const [ws, we] = this._winBounds();
+    if (we <= ws) return;
+    for (const m of this.markers) {
+      if (m.time < ws || m.time > we) continue; // clipped out with the window (zoom/crop)
+      const x = Math.round((m.time - ws) / (we - ws) * this.cssW) + 0.5;
+      const col = m.color || this.T.accent;
+      ctx.strokeStyle = col; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(x, this.contentTop); ctx.lineTo(x, this.contentTop + this.viewH); ctx.stroke();
+      if (m.label) {
+        ctx.fillStyle = col;
+        ctx.font = '10px Menlo, Consolas, monospace'; ctx.textBaseline = 'middle';
+        ctx.fillText(String(m.label), x + 4, this.contentTop + 8);
+        ctx.font = '11px Menlo, Consolas, monospace';
+      }
+    }
+  }
+
   // Synced crosshair: a vertical line on the minimap at the hovered domain value, plus the
   // matching line on the main content when that value is inside the current window.
   _drawCrosshair() {
@@ -987,6 +1015,7 @@ export class FlameView extends BaseView {
       this._paintList(this.boxes, this.contentTop, false, 0);
       ctx.restore();
       this._drawMetricLanes();
+      this._drawMarkers();
       this._drawCrosshair();
       this._drawAxis();
     } else { // no minimap fallback

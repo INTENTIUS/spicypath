@@ -14,6 +14,8 @@
 //   src     — bundled sample path or live pprof URL (omitted for dropped local files)
 //   srcType — 'sample'|'live'|'url' (disambiguates src on restore)
 //   srcSec  — seconds param for live pprof (only when srcType === 'live')
+//   mk      — FG-065 timeline markers: [[time, label], …] or [[time, label, color], …]
+//             (omitted when none; drawn in chart mode only)
 //
 // These are the ONLY two exported functions; everything DOM/view-related stays in index.html.
 

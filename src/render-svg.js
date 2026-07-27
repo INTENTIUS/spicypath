@@ -41,6 +41,17 @@ export function renderSVG(boxes, p, opts) {
     `<rect width="${W}" height="${H}" fill="#0d1117"/>`];
   if (opts.title) out.push(`<text x="8" y="20" fill="#e6edf3" font-size="13" font-family="Helvetica,Arial,sans-serif">${esc(opts.title)}</text>`);
   paintBoxes(out, boxes, p, { yTop: top, row, matched: opts.matched, diff: opts.diff, maxAbsDelta: opts.maxAbsDelta });
+  // FG-065 — timeline event markers: one-pixel full-height rules with a top-edge label,
+  // painted AFTER the boxes so frame geometry is untouched. `opts.markers` is pixel-space
+  // ([{ x, label, color? }]) — the caller owns the time→x mapping, since only it knows the
+  // window this box list was laid out for. Only meaningful for chart-mode (time-ordered)
+  // renders; callers must not pass markers for aggregated layouts, where x is not time.
+  for (const m of opts.markers || []) {
+    if (!(m.x >= 0) || m.x > W) continue;
+    const x = (Math.round(m.x) + 0.5).toFixed(1), col = m.color || '#58a6ff';
+    out.push(`<line x1="${x}" y1="${top}" x2="${x}" y2="${H - 6}" stroke="${col}" stroke-width="1"/>`);
+    if (m.label) out.push(`<text x="${(Number(x) + 4).toFixed(1)}" y="${top + 12}" fill="${col}" font-size="10">${esc(m.label)}</text>`);
+  }
   out.push('</svg>');
   return out.join('\n');
 }

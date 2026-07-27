@@ -345,6 +345,7 @@
     import { buildDiff } from './diff.js';
     import { encodeHashState, decodeHashState } from './urlstate.js'; // FG-029
     import { renderSVG } from './render-svg.js';
+    import { chartLayout, firstMatchTime } from './flamechart.js'; // FG-065
     import { layout } from './layout.js';
     import { buildCallNodeTable, mergedThread } from './callnode.js';
     import { setTheme, listThemes, getThemeName, getTokens, luminance } from './theme.js';
@@ -615,6 +616,8 @@
         state.srcType = _hashSource.type; // 'sample' | 'live' | 'url' — disambiguates on restore
         if (_hashSource.type === 'live') state.srcSec = _hashSource.seconds;
       }
+      // FG-065: timeline markers ride along so a shared link reopens with the annotation intact
+      if (_markers.length) state.mk = _markers.map((m) => (m.color ? [m.time, m.label, m.color] : [m.time, m.label]));
       const encoded = encodeHashState(state);
       history.replaceState(null, '', '#' + encoded);
     }
@@ -631,6 +634,10 @@
     // _hashSource tracks what kind of source is active (for round-trip URLs).
     // null = dropped local file (cannot be re-fetched)
     let _hashSource = null; // { type: 'sample', path } | { type: 'live', url, seconds }
+    // FG-065: timeline markers — shell-owned source of truth ({ time, label, color? }[]),
+    // re-applied on every rebuild() and persisted in URL state as `mk`. Cleared with the profile.
+    let _markers = [];
+    function addMarker(m) { _markers.push(m); if (view && view.setMarkers) view.setMarkers(_markers); _scheduleHashWrite(); }
     // _restoringHash = true while we're applying a decoded state so we don't overwrite it.
     let _restoringHash = false;
 
@@ -698,6 +705,13 @@
           searchEl.value = state.q;
           if (view) view.setSearch(state.q);
         }
+        // 8. FG-065: timeline markers (shell-owned; re-applied to every fresh view)
+        if (Array.isArray(state.mk)) {
+          _markers = state.mk
+            .filter((m) => Array.isArray(m) && typeof m[0] === 'number')
+            .map(([time, label, color]) => (color ? { time, label: String(label ?? ''), color: String(color) } : { time, label: String(label ?? '') }));
+          if (view) view.setMarkers(_markers);
+        }
         updateInfo();
       } finally {
         _restoringHash = false;
@@ -726,7 +740,7 @@
       const idx = typeof activeThread === 'number' ? activeThread : 0;
       return (idx >= 0 && idx < n) ? idx : 0;
     }
-    function rebuild() { if (view) view.dispose(); const V = VIEWS[viewType] || FlameView; const thread = _resolveThreadArg(); view = new V(cv, profile, wtSel.value, mode, { onSelect: showDetail, thread }); view.collapse = collapsed; view.setSearch(searchEl.value); window.__fv = view; /* test handle (test/browser.ts) */ updateThreadToken(); }
+    function rebuild() { if (view) view.dispose(); const V = VIEWS[viewType] || FlameView; const thread = _resolveThreadArg(); view = new V(cv, profile, wtSel.value, mode, { onSelect: showDetail, thread }); view.collapse = collapsed; view.setSearch(searchEl.value); if (view.setMarkers) view.setMarkers(_markers); /* FG-065: shell owns markers; every fresh view gets them */ window.__fv = view; /* test handle (test/browser.ts) */ updateThreadToken(); }
 
     // FG-042: Vaus mode — hidden easter egg. Snapshot the host view, overlay the game.
     // The host view object is never mutated; after quit we repaint it in place (no rebuild).
@@ -895,6 +909,9 @@
       // FG-053: default to 'all threads' (merged) when threads.length > 1 so nothing is hidden.
       // threads:[] for heap profiles → activeThread stays 0; _resolveThreadArg() returns 0.
       activeThread = profile.threads.length > 1 ? 'all' : 0;
+      // FG-065: a marker's time is meaningful only against the profile it was placed on —
+      // clear on every new load; hash restore (below) re-populates from `mk` when present.
+      _markers = [];
       // Check if there's a hash state to restore (only on initial load, not on subsequent loads)
       const pendingState = _pendingHashState;
       _pendingHashState = null;
@@ -978,7 +995,21 @@
       const wt = wtSel.value;
       if (kind === 'speedscope') download('profile.speedscope.json', exportSpeedscope(profile, wt), 'application/json');
       else if (kind === 'folded') download('profile.folded', exportFolded(profile, wt), 'text/plain');
-      else if (kind === 'svg') { const ct = buildCallNodeTable(profile, _resolveThreadArg(), wt); const boxes = layout(ct, { width: 1400, minWidth: 0.5, collapse: true }); download('profile.svg', renderSVG(boxes, profile, { width: 1400, title: 'flame graph export' }), 'image/svg+xml'); }
+      else if (kind === 'svg') {
+        // FG-065: export what you see — in Timeline the snapshot is the time-ordered chart
+        // (current window), carrying search dimming and markers; elsewhere it stays the
+        // aggregated flame. Markers are pixel-mapped here because only this side knows the
+        // window (render-svg.js's opts.markers contract).
+        if (mode === 'chart' && view && view.chart) {
+          const W = 1400, [ws, we] = view._winBounds();
+          const boxes = chartLayout(view.chart, profile, { width: W, minWidth: 0.5, winStart: ws, winEnd: we });
+          const px = we > ws ? W / (we - ws) : 0;
+          const markers = _markers.filter((m) => m.time >= ws && m.time <= we).map((m) => ({ x: (m.time - ws) * px, label: m.label, color: m.color }));
+          download('profile.svg', renderSVG(boxes, profile, { width: W, title: 'flame chart export (time-ordered)', matched: view.matchedFuncs, markers }), 'image/svg+xml');
+        } else {
+          const ct = buildCallNodeTable(profile, _resolveThreadArg(), wt); const boxes = layout(ct, { width: 1400, minWidth: 0.5, collapse: true }); download('profile.svg', renderSVG(boxes, profile, { width: 1400, title: 'flame graph export' }), 'image/svg+xml');
+        }
+      }
       else if (kind === 'markdown') download('profile.md', exportMarkdown(profile, wt), 'text/markdown');
     }
     function toggleCollapse() { collapsed = !collapsed; if (view) view.setCollapse(collapsed); syncCollapseToken(); }
@@ -1430,6 +1461,24 @@
       }
       if (profile) for (const u of ['nanoseconds', 'microseconds', 'milliseconds', 'seconds', 'bytes', 'samples']) c.push(['Weight unit: ' + u, () => relabelWeight(u)]);
       c.push([(collapsed ? 'Disable' : 'Enable') + ' collapse', () => toggleCollapse()]);
+      // FG-065: timeline markers — chart mode only (markers need hasTiming; elsewhere a
+      // vertical position on the x-axis means nothing). Derived composes with the search
+      // the user already typed; cursor placement captures the hover time at palette-open.
+      if (profile && view && mode === 'chart' && view.chart) {
+        const q = searchEl.value;
+        if (q && view.matchedFuncs && view.matchedFuncs.size) {
+          c.push([`Marker: first frame matching "${q}"`, () => {
+            const t = firstMatchTime(view.chart, profile, view.matchedFuncs);
+            if (t != null) addMarker({ time: t, label: q });
+          }]);
+        }
+        const hv = view.hoverV; // captured now — hover state may be gone by the time the row is clicked
+        if (hv != null) {
+          const lbl = view._fmtTime(hv - view.chart.start);
+          c.push([`Marker at cursor (${lbl})`, () => addMarker({ time: hv, label: lbl })]);
+        }
+        if (_markers.length) c.push([`Clear ${_markers.length} marker(s)`, () => { _markers = []; if (view.setMarkers) view.setMarkers(_markers); _scheduleHashWrite(); }]);
+      }
       c.push(['Export: speedscope JSON', () => doExport('speedscope')]);
       c.push(['Export: folded', () => doExport('folded')]);
       c.push(['Export: SVG snapshot', () => doExport('svg')]);

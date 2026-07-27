@@ -43,6 +43,20 @@ export function buildFlameChart(p, threadIndex) {
   return { spans, start, end, maxDepth };
 }
 
+// FG-065 — the derived-marker source: the earliest span whose func is in `matchedFuncs`
+// (the same set the search box builds — regex when the query compiles, substring otherwise),
+// or null when nothing matches. Time is in the chart's own domain, so it drops straight into
+// a marker's `time`.
+export function firstMatchTime(chart, p, matchedFuncs) {
+  if (!chart || !matchedFuncs || matchedFuncs.size === 0) return null;
+  let best = null;
+  for (const s of chart.spans) {
+    if (!matchedFuncs.has(p.frameTable.func[s.frame])) continue;
+    if (best == null || s.x0 < best) best = s.x0;
+  }
+  return best;
+}
+
 // Time spans → pixel boxes for a [winStart,winEnd] window (zoom). Same box shape as the
 // graph layout (func/depth/x/w) so the SVG/Canvas paint is reused; plus frame/t0/t1.
 export function chartLayout(chart, p, opts) {

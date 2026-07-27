@@ -6,7 +6,7 @@ import { parsePprof } from './parse-pprof.ts';
 import { parseCpuProfile } from './parse-cpuprofile.ts';
 import { buildCallNodeTable } from '../src/callnode.js';
 import { layout } from '../src/layout.js';
-import { buildFlameChart, chartLayout } from '../src/flamechart.js';
+import { buildFlameChart, chartLayout, firstMatchTime } from '../src/flamechart.js';
 import { buildSandwich } from '../src/sandwich.js';
 import { renderSVG, renderSandwichSVG, renderChartMinimapSVG } from '../src/render-svg.js';
 import { parseSpeedscope } from './parse-speedscope.ts';
@@ -58,6 +58,15 @@ function emit(label: string, p: Profile, base: string): void {
     const cb = chartLayout(chart, p, { width: W, minWidth: 0.5 });
     writeFileSync(`test/out/${base}-chart.svg`, renderSVG(cb, p, { width: W, title: `${label} — flame CHART (time-ordered) · ${cb.length} boxes` }));
     console.log(`  ${base} chart: ${chart.spans.length} time-spans → ${cb.length} chart boxes`);
+    // FG-065/FG-066 integration proof: search-dim + a derived marker on the first matched
+    // frame, in one exported chart SVG — attributed colors, dimming, and the annotation together.
+    const mt = firstMatchTime(chart, p, matched);
+    if (mt != null) {
+      const px = W / (chart.end - chart.start);
+      const markers = [{ x: (mt - chart.start) * px, label: 'first "fib"' }];
+      writeFileSync(`test/out/${base}-chart-markers.svg`, renderSVG(cb, p, { width: W, title: `${label} — chart + derived marker at first "fib" match`, matched, markers }));
+      console.log(`  ${base} marker: first "fib" frame at t=${mt}`);
+    }
     // minimap crop proof: window = middle 30%
     const mini = chartLayout(chart, p, { width: W, minWidth: 0.5, winStart: chart.start, winEnd: chart.end });
     let mmd = 0; for (const b of mini) if (b.depth > mmd) mmd = b.depth;
