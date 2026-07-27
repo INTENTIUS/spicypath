@@ -700,10 +700,13 @@
           view.win = state.win;
           view.relayout();
         }
-        // 7. search
+        // 7. search — and SHOW the pill: a restored query is an active filter, and an
+        // invisible active filter reads as "the viewer is broken" to whoever opened the
+        // shared link (the whole strip dims with no visible cause).
         if (state.q) {
           searchEl.value = state.q;
           if (view) view.setSearch(state.q);
+          document.getElementById('searchpill').classList.add('on');
         }
         // 8. FG-065: timeline markers (shell-owned; re-applied to every fresh view)
         if (Array.isArray(state.mk)) {
