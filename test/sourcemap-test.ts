@@ -303,11 +303,13 @@ console.log('\n=== remapProfile integration tests ===');
   check('integration: frame line for funcB remapped from 202 → 52',
     frameLineB === 52, `frameLine=${frameLineB}`);
 
-  // packageOf now uses original file/name for funcA
+  // packageOf now uses original file/name for funcA. FG-064: a remapped JS path
+  // attributes by its source root ('src'), not the file basename — the point of
+  // remapping is that the ORIGINAL path drives grouping, and it does.
   if (idxActualA >= 0) {
     const pkg = packageOf('actualA', 'src/module.ts');
-    check('integration: packageOf after remap uses original file (src/module)',
-      pkg === 'module' || pkg.includes('module'), `packageOf=${pkg}`);
+    check('integration: packageOf after remap uses original file (source root "src")',
+      pkg === 'src', `packageOf=${pkg}`);
   }
 
   // Sample count preserved (1 sample with weight 10)
