@@ -10,6 +10,13 @@ linkable — the entries record *what* shipped and *why*, not the original commi
 
 ## Enhancements (post-M4)
 
+- FG-064 Node/JS package attribution (epic FG-066) — `packageOf` gains a JS branch keyed on the
+  file path, honoring `colors.js`'s "hue = module/package" contract for `.cpuprofile` input: the
+  innermost `node_modules/` segment wins (scoped packages keep `@scope/name`, nested copies
+  attribute to their real owner), `node:` internals bucket as one package, and app frames group
+  by source root (`src`, monorepo `packages/<member>`, …) instead of fragmenting per file
+  basename. JVM slash-style, Go dot-style, and DSO attribution are untouched and now pinned by
+  tests. A profile of a large dependency tree reads as a handful of packages, which is the truth.
 - FG-055 macOS `sample`(1) / Instruments call-tree — read the indented "Call graph:" text that
   `sample <pid>` and Instruments emit (a zero-setup macOS profile). `src/parse-sample.js` walks the
   indentation (tolerating sample's `+ ! : |` tree markers), turns each `Thread_…` block into a real
