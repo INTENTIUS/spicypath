@@ -10,6 +10,11 @@ linkable — the entries record *what* shipped and *why*, not the original commi
 
 ## Enhancements (post-M4)
 
+- FG-066 follow-up: `file:` search prefix — the search box (and URL-state `q`) can match on a
+  func's FILE path instead of its name (`file:my-app`, regex supported). JS function names
+  carry no ownership but paths do, so this is the one-keystroke way to light "my code" vs
+  everything else in any JS profile. Extracted `matchFuncs` as a pure, headless-tested core.
+
 - FG-065 Timeline event markers (epic FG-066) — labeled vertical annotations at a timestamp in
   Timeline: `{ time, label, color? }` against the thread's time origin, drawn as a one-pixel
   full-height rule with a top-edge label, painted after the boxes so frame geometry never moves.

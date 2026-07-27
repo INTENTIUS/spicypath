@@ -24,6 +24,29 @@ const METRIC_LABEL_W = 54; // px reserved on the left for the series name+unit l
 const TIME_TO_SEC = { nanoseconds: 1e-9, microseconds: 1e-6, milliseconds: 1e-3, seconds: 1 };
 const maxDepthOf = (bs) => { let m = 0; for (const b of bs) if (b.depth > m) m = b.depth; return m; };
 
+// Search → matched func-index set, extracted pure so it's testable headless and reusable
+// by anything that needs "which funcs does this query light". Two forms:
+//   - plain text: regex-or-substring over FUNCTION NAMES (the original behavior)
+//   - `file:pattern`: regex-or-substring over the func's FILE path — the natural way to
+//     light "my code" vs "everything else", since JS function names carry no ownership
+//     but file paths do (the FG-064 packageOf insight, applied to search)
+export function matchFuncs(p, query) {
+  const filePrefix = /^file:/i.test(query);
+  const needle = filePrefix ? query.slice(5) : query;
+  const m = new Set();
+  if (!needle) return m;
+  let re = null; try { re = new RegExp(needle, 'i'); } catch { re = null; }
+  const lower = needle.toLowerCase();
+  const hit = (s) => (re ? re.test(s) : s.toLowerCase().includes(lower));
+  for (let f = 0; f < p.funcTable.name.length; f++) {
+    const s = filePrefix
+      ? (p.funcTable.file[f] >= 0 ? (p.stringTable[p.funcTable.file[f]] || '') : '')
+      : (p.stringTable[p.funcTable.name[f]] || '');
+    if (hit(s)) m.add(f);
+  }
+  return m;
+}
+
 // ──────────────────────────────────────────────────────────────────────────────────────
 // BaseView — the shared, view-type-agnostic context. A concrete view extends this and adds
 // geometry: relayout(), draw(), _hit(px,py), and interaction. The base supplies everything
@@ -150,9 +173,7 @@ export class BaseView {
   setSearch(q) {
     this.query = q || '';
     if (!this.query) { this.matchedFuncs = null; this._searchInfo(0, 0); this._schedule(); return; }
-    let re = null; try { re = new RegExp(this.query, 'i'); } catch { re = null; }
-    const lower = this.query.toLowerCase(), names = this.p.funcTable.name, m = new Set();
-    for (let f = 0; f < names.length; f++) { const nm = this.p.stringTable[names[f]] || ''; if (re ? re.test(nm) : nm.toLowerCase().includes(lower)) m.add(f); }
+    const m = matchFuncs(this.p, this.query);
     this.matchedFuncs = m;
     let ms = 0; for (let n = 0; n < this.ct.self.length; n++) if (m.has(this.ct.func[n])) ms += this.ct.self[n];
     this._searchInfo(m.size, this.ct.grandTotal ? ms / this.ct.grandTotal : 0);
