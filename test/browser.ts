@@ -1469,6 +1469,33 @@ try {
     check('FG-044: fixture has a function with file+line (needed for map test)', false, 'no usable func found — test skipped');
   }
 
+  // ── FG-065: timeline markers (shell wiring: hash → view, mode gating, rebuild survival) ──
+  {
+    // Fresh timed profile, Timeline mode, then apply a hash state carrying two markers.
+    await evalIn(`window.__app.loadSample('samples/node.cpuprofile')`);
+    await poll(`window.__fv && /node\\.cpuprofile/.test(document.getElementById('info').innerText||'') ? 1 : 0`);
+    const mkStart = await evalIn(`window.__fv.chart ? window.__fv.chart.start : null`);
+    if (mkStart != null) {
+      await evalIn(`window.__app.applyHashState({ vt: 'flame', mode: 'chart', mk: [[${JSON.stringify(mkStart)} + 100, 'boundary'], [${JSON.stringify(mkStart)} + 200, 'second', '#ff00aa']] })`);
+      await sleep(60);
+      const applied = await evalIn(`window.__fv.markers.length === 2 && window.__fv.markers[0].label === 'boundary' && window.__fv.mode === 'chart' ? 1 : 0`);
+      check('FG-065: hash-state markers reach the view in chart mode', applied === 1, `applied=${applied}`);
+      // Mode gating: markers stay in state but a non-chart mode paints without them (no crash),
+      // and coming back to Timeline they're still there — the view was rebuilt in between.
+      // The mode changes also schedule the debounced hash write (80ms), checked after.
+      await evalIn(`window.__app.setMode('graph')`);
+      await sleep(40);
+      await evalIn(`window.__app.setMode('chart')`);
+      await sleep(150);
+      const survived = await evalIn(`window.__fv.markers.length === 2 ? 1 : 0`);
+      check('FG-065: markers survive a mode round-trip (rebuild re-applies)', survived === 1, `survived=${survived}`);
+      const mkInHash = await evalIn(`(()=>{ try { const s = JSON.parse(atob(location.hash.slice(1))); return Array.isArray(s.mk) && s.mk.length === 2 ? 1 : 0; } catch { return 0; } })()`);
+      check('FG-065: markers round-trip into location.hash (mk)', mkInHash === 1, `mkInHash=${mkInHash}`);
+    } else {
+      check('FG-065: fixture has a chart (needed for marker test)', false, 'no chart — test skipped');
+    }
+  }
+
   // ── FG-042: Vaus mode (easter-egg overlay) ─────────────────────────────────────────────
   // The game overlays the canvas over a read-only snapshot of the host view's boxes. Entering
   // and quitting must never mutate the underlying analytical view.

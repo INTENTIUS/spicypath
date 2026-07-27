@@ -10,6 +10,16 @@ linkable — the entries record *what* shipped and *why*, not the original commi
 
 ## Enhancements (post-M4)
 
+- FG-065 Timeline event markers (epic FG-066) — labeled vertical annotations at a timestamp in
+  Timeline: `{ time, label, color? }` against the thread's time origin, drawn as a one-pixel
+  full-height rule with a top-edge label, painted after the boxes so frame geometry never moves.
+  Two sources via ⌘K: derived (first frame matching the search already typed, reusing the
+  search's own matched set — `firstMatchTime` in `flamechart.js`) and cursor placement at the
+  hovered time. Markers are shell-owned, survive rebuilds, clear with the profile, hide outside
+  Timeline (a vertical x-position means nothing in Aggregated/Sandwich/Diff), clip with the
+  zoom window, and round-trip through URL state (`mk`). The SVG export gains export-what-you-see:
+  in Timeline it snapshots the time-ordered chart with search dimming and markers
+  (`render-svg.js` `opts.markers`, pixel-space) instead of always exporting the aggregated flame.
 - FG-064 Node/JS package attribution (epic FG-066) — `packageOf` gains a JS branch keyed on the
   file path, honoring `colors.js`'s "hue = module/package" contract for `.cpuprofile` input: the
   innermost `node_modules/` segment wins (scoped packages keep `@scope/name`, nested copies
